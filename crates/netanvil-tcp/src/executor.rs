@@ -6,7 +6,7 @@ use std::future::Future;
 use std::io;
 use std::pin::pin;
 use std::sync::Once;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use compio::buf::BufResult;
 use netanvil_net::{
@@ -259,7 +259,7 @@ impl TcpExecutor {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };
-        let connecting = Instant::now();
+        let connecting = netanvil_clock::now();
         let options = ConnectOptions {
             fast_open: self.connect.fast_open && waits,
             ..self.connect.clone()
@@ -281,7 +281,7 @@ impl TcpExecutor {
         connect(&conn.stream, agreement.target)
             .await
             .map_err(classify_connect)?;
-        attempt.connected(connecting.elapsed());
+        attempt.connected(netanvil_clock::since(connecting));
         if agreement.drained {
             conn.inbound = Inbound::Drained(Drain::spawn(&conn.stream));
         }
@@ -486,7 +486,7 @@ async fn warn_if_stalled(
     static WARNED: Once = Once::new();
     let mut read = pin!(read);
     while !WARNED.is_completed() {
-        if let Ok(result) = compio::time::timeout(REPLY_STALLED, read.as_mut()).await {
+        if let Ok(result) = netanvil_clock::timeout(REPLY_STALLED, read.as_mut()).await {
             return result;
         }
         if attempt.stalled_for(REPLY_STALLED / 2) {

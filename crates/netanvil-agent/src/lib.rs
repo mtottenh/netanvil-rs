@@ -5,11 +5,16 @@
 //! and the authentication of clients, nothing protocol-specific.
 
 mod capacity;
+mod clock;
 mod cluster;
 mod details;
 mod lifecycle;
 mod progress;
+pub mod runner;
 pub mod server;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use capacity::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
+pub use runner::TestRunner;
 pub use server::{route_list, AgentServer};

@@ -24,3 +24,7 @@ netanvil-test-servers = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-types = { workspace = true }
 netanvil-metrics = { workspace = true }
+
+# Denied in the library, see clippy.toml. Tests may use the real clock.
+[lints.clippy]
+disallowed_methods = "allow"

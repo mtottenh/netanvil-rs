@@ -15,7 +15,7 @@ const NOT_BY_DEFAULT: &[(&str, &str)] = &[
 ];
 
 /// Crates that everything else is built on. All their libraries are documented.
-const AT_THE_BOTTOM: [&str; 2] = ["topology", "types"];
+const AT_THE_BOTTOM: [&str; 3] = ["clock", "topology", "types"];
 
 type Names = BTreeSet<String>;
 /// Each name with others.
@@ -332,34 +332,43 @@ fn claude_md_names_all_crates_and_no_others() {
     assert_none(&found, "CLAUDE.md");
 }
 
+/// Features that only tests may enable: helpers such as one that makes somebody
+/// up who has shown no certificate, and the simulated clock.
+const FOR_TESTS: [&str; 2] = ["testing", "sim"];
+
 /// Every place that builds helpers for tests into something else than tests.
 fn testing_outside_of_tests(metadata: &serde_json::Value) -> Vec<String> {
-    let is_testing = |feature: &&serde_json::Value| {
-        let feature = feature.as_str().unwrap();
-        feature.rsplit('/').next() == Some("testing")
+    let for_tests = |feature: &serde_json::Value| {
+        let feature = feature.as_str().unwrap().rsplit('/').next()?;
+        FOR_TESTS.into_iter().find(|name| *name == feature)
     };
     let mut found = Vec::new();
     for package in metadata["packages"].as_array().unwrap() {
         let of = package["name"].as_str().unwrap();
         for dependency in package["dependencies"].as_array().unwrap() {
             let mut features = dependency["features"].as_array().unwrap().iter();
-            if dependency["kind"] != "dev" && features.any(|f| is_testing(&f)) {
+            if dependency["kind"] == "dev" {
+                continue;
+            }
+            if let Some(feature) = features.find_map(for_tests) {
                 let name = dependency["name"].as_str().unwrap();
-                found.push(format!("{of} always uses `testing` of {name}"));
+                found.push(format!("{of} always uses `{feature}` of {name}"));
             }
         }
         for (name, features) in package["features"].as_object().unwrap() {
             let mut features = features.as_array().unwrap().iter();
-            if name != "testing" && features.any(|f| is_testing(&f)) {
-                found.push(format!("the feature `{name}` of {of} includes `testing`"));
+            if FOR_TESTS.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(feature) = features.find_map(for_tests) {
+                found.push(format!("the feature `{name}` of {of} includes `{feature}`"));
             }
         }
     }
     found
 }
 
-/// With the feature `testing`, a crate has helpers that nobody else may have: such as
-/// one that makes somebody up who has shown no certificate.
+/// What a crate has with a feature for tests, nobody else may have.
 #[test]
 fn only_tests_have_the_helpers_for_tests() {
     let found = testing_outside_of_tests(&metadata());
@@ -392,10 +401,98 @@ fn only_tests_have_the_helpers_for_tests() {
             workspace(null.clone(), "client", of_all("testing")),
             &by_default,
         ),
-        (workspace(null, "client", of_all("b?/testing")), &by_default),
+        (
+            workspace(null.clone(), "client", of_all("b?/testing")),
+            &by_default,
+        ),
+        (
+            workspace(null.clone(), "sim", serde_json::json!({})),
+            &["a always uses `sim` of b"],
+        ),
+        (
+            workspace(null, "client", of_all("b/sim")),
+            &["the feature `default` of a includes `sim`"],
+        ),
+        (
+            workspace(
+                "dev".into(),
+                "sim",
+                serde_json::json!({ "testing": ["b/sim"] }),
+            ),
+            &[],
+        ),
     ] {
         assert_eq!(testing_outside_of_tests(&metadata), expected);
     }
+}
+
+/// Crates whose code runs on the threads that send requests. Tests put such a
+/// thread on a simulated clock, so the libraries of these crates may not ask the
+/// system for the time or wait on it. Clippy denies the calls that their
+/// `clippy.toml` lists.
+const ON_THE_CLOCK: [&str; 7] = ["core", "dns", "http", "net", "redis", "tcp", "udp"];
+
+/// A crate of which only one module is on the clock, with the file of that
+/// module: the model of a target among the servers for tests, which listen on
+/// real sockets and wait on the real clock.
+const PARTLY_ON_THE_CLOCK: [(&str, &str); 1] = [("test-servers", "src/model.rs")];
+
+/// The file of a crate that has to deny the real clock, if it is on the clock.
+fn file_on_the_clock(name: &str) -> Option<&'static str> {
+    let partly = PARTLY_ON_THE_CLOCK.iter().find(|(part, _)| *part == name);
+    match partly {
+        Some((_, file)) => Some(file),
+        None => ON_THE_CLOCK.contains(&name).then_some("src/lib.rs"),
+    }
+}
+
+/// What a crate lacks for clippy to deny the real clock in its library, and
+/// nowhere else. `files` are its `clippy.toml`, which is the same as `rule` in
+/// all of them, the file that is on the clock (`src/lib.rs` for a whole crate)
+/// and its `Cargo.toml`.
+fn real_clock_not_denied(rule: &str, files: [&str; 3]) -> Vec<&'static str> {
+    let [own_rule, library, manifest] = files;
+    let denied = "\n#![cfg_attr(not(test), deny(clippy::disallowed_methods))]\n";
+    // Without that, every test that uses the real clock gets a warning.
+    let allowed = "\n[lints.clippy]\ndisallowed_methods = \"allow\"\n";
+    let mut found = Vec::new();
+    if own_rule != rule {
+        found.push("clippy.toml differs");
+    }
+    if !library.contains(denied) {
+        found.push("what is on the clock does not deny the calls");
+    }
+    if !manifest.contains(allowed) {
+        found.push("Cargo.toml does not allow the calls elsewhere");
+    }
+    found
+}
+
+#[test]
+fn the_real_clock_is_denied_where_tests_simulate_it() {
+    let rule = read("crates/netanvil-core/clippy.toml");
+    assert!(rule.contains("\"std::time::Instant::now\""), "{rule}");
+    let files = |name: &str, on_the_clock: &str| {
+        let file = |file| root().join(format!("crates/{PREFIX}{name}/{file}"));
+        ["clippy.toml", on_the_clock, "Cargo.toml"]
+            .map(|name| std::fs::read_to_string(file(name)).unwrap_or_default())
+    };
+    let mut found = Vec::new();
+    for (name, dependencies) in &Workspace::load().dependencies {
+        if let Some(on_the_clock) = file_on_the_clock(name) {
+            let files = files(name, on_the_clock);
+            let missing = real_clock_not_denied(&rule, files.each_ref().map(|file| &**file));
+            found.extend(missing.iter().map(|what| format!("{name}: {what}")));
+        } else if dependencies.contains("netanvil-clock") {
+            found.push(format!("{name} uses the clock: add it to ON_THE_CLOCK"));
+        }
+    }
+    assert_none(&found, "crates/netanvil-core/clippy.toml");
+
+    // A crate that is not on the clock has none of it.
+    let files = files("types", "src/lib.rs");
+    let missing = real_clock_not_denied(&rule, files.each_ref().map(|file| &**file));
+    assert_eq!(missing.len(), 3, "{missing:?}");
 }
 
 /// The comparison itself, with a workspace of two crates.

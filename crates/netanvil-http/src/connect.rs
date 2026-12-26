@@ -228,10 +228,10 @@ async fn timed<T>(total: &Cell<Duration>, future: impl Future<Output = T>) -> T 
     struct Timer<'a>(&'a Cell<Duration>, Instant);
     impl Drop for Timer<'_> {
         fn drop(&mut self) {
-            self.0.set(self.0.get() + self.1.elapsed());
+            self.0.set(self.0.get() + netanvil_clock::since(self.1));
         }
     }
-    let _timer = Timer(total, Instant::now());
+    let _timer = Timer(total, netanvil_clock::now());
     future.await
 }
 

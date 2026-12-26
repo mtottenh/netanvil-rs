@@ -97,6 +97,10 @@ impl Tasks {
         // reference to their socket until the kernel has confirmed that. The
         // runtime may not run again, so give it the chance here.
         take_turns();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the wait is for the kernel, which takes real time"
+        )]
         let _ = Runtime::try_with_current(|runtime| {
             let deadline = Instant::now() + CONFIRM_TIMEOUT;
             loop {

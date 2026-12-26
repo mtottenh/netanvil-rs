@@ -14,6 +14,11 @@
 //! The kernel counts for each CPU. Every such thread therefore has [`Breaks`]
 //! of its own, and needs a CPU of its own.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "breaks are counted in the CPU time the thread has used, which only goes with the real clock"
+)]
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 

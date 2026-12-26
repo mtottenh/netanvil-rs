@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 description = "HTTP control API for netanvil-rs load testing"
 
+[features]
+# A way to a control server that needs no socket, and the server on the runtime
+# of its caller, for tests on a clock that they have paused. Enable it in
+# dev-dependencies only.
+testing = ["netanvil-serve/testing"]
+
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
@@ -22,11 +28,14 @@ flume = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Its own tests ask a server in their process, on a clock that only moves when
+# they wait.
+netanvil-api = { workspace = true, features = ["testing"] }
 netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-http = { workspace = true }
 netanvil-test-servers = { workspace = true }
 netanvil-topology = { workspace = true, features = ["testing"] }
 tempfile = "3"
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 axum = { workspace = true }
 compio = { workspace = true }

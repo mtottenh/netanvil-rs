@@ -97,21 +97,26 @@ impl<T> Drop for Receiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_clock::sim;
 
-    #[compio::test]
-    async fn delivers_across_tasks() {
-        let (tx, rx) = oneshot();
-        let task = compio::runtime::spawn(rx);
-        compio::time::sleep(std::time::Duration::from_millis(1)).await;
-        tx.send(7).unwrap();
-        assert_eq!(task.await.unwrap(), Some(7));
+    #[test]
+    fn delivers_across_tasks() {
+        sim::run(async {
+            let (tx, rx) = oneshot();
+            let task = compio::runtime::spawn(rx);
+            netanvil_clock::sleep(std::time::Duration::from_millis(1)).await;
+            tx.send(7).unwrap();
+            assert_eq!(task.await.unwrap(), Some(7));
+        });
     }
 
-    #[compio::test]
-    async fn dropped_sender_resolves_to_none() {
-        let (tx, rx) = oneshot::<u8>();
-        drop(tx);
-        assert_eq!(rx.await, None);
+    #[test]
+    fn dropped_sender_resolves_to_none() {
+        sim::run(async {
+            let (tx, rx) = oneshot::<u8>();
+            drop(tx);
+            assert_eq!(rx.await, None);
+        });
     }
 
     #[test]

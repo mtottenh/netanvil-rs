@@ -13,6 +13,10 @@
 //! - [`generator`] -- [`SimpleRedisGenerator`] implementing [`RequestGenerator`].
 //! - [`transformer`] -- [`RedisNoopTransformer`] implementing [`RequestTransformer`].
 
+// What time it is and every wait come from netanvil-clock, so that tests can put
+// the threads of this crate on a simulated clock. clippy.toml lists the calls.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod executor;
 pub mod generator;
 pub mod resp;

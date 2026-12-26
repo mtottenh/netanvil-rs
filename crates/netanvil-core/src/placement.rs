@@ -118,6 +118,22 @@ impl CpuClaim {
         }
     }
 
+    /// A claim on no CPU, for a test with this many workers whose threads are
+    /// none of the system: those of a test on a simulated clock.
+    pub(crate) fn of_no_cpus(num_workers: usize) -> Self {
+        let layout = CoreLayout {
+            timer: None,
+            workers: vec![None; num_workers],
+            coordinator: None,
+        };
+        Self {
+            pool: CpuPool::of_this_process(),
+            layout,
+            kept_free: CpuSet::new(),
+            claims: &CLAIMS,
+        }
+    }
+
     fn among(pool: CpuPool, num_workers: usize, claims: &'static Claims) -> Self {
         let mut claimed = claims.claimed.lock().unwrap();
         let layout = pool.layout(&claimed.cpus, num_workers);
@@ -137,6 +153,10 @@ impl CpuClaim {
             let busy = &cpus & &claimed.cpus;
             !busy.is_empty() && busy.is_subset(&claimed.left_behind)
         };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "waits for threads of other tests, which are not on the clock of this one"
+        )]
         let waited = claims
             .released
             .wait_timeout_while(claimed, patience, is_leaving);

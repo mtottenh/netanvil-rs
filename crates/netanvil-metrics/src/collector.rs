@@ -60,6 +60,8 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     counts: Cell<Counts>,
     first_errors: RefCell<FirstErrors<Instant>>,
     window_start: Cell<Instant>,
+    /// What time it is for the thread of this collector.
+    now: fn() -> Instant,
     /// HTTP status codes >= this threshold count as errors.
     /// 0 means only transport errors count (error field set).
     error_threshold: u16,
@@ -138,6 +140,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             counts: Cell::default(),
             first_errors: RefCell::default(),
             window_start: Cell::new(Instant::now()),
+            now: Instant::now,
             error_threshold,
             handout_lead_sum_ns: Cell::new(0),
             timer_delay_sum_ns: Cell::new(0),
@@ -165,6 +168,14 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
 }
 
 impl<P: PacketCounterSource> HdrMetricsCollector<P> {
+    /// Take the time of the windows from this clock instead of that of the
+    /// system, beginning with a new window. The requests of a worker have a
+    /// clock that a test can simulate; this crate does not know it.
+    pub fn set_clock(&mut self, now: fn() -> Instant) {
+        self.now = now;
+        self.window_start.set(now());
+    }
+
     /// Set the shared CPU affinity counters (written by the HTTP executor,
     /// drained by snapshot()). Call once during per-core setup.
     pub fn set_affinity_counters(
@@ -426,7 +437,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
     }
 
     fn snapshot(&self) -> MetricsSnapshot {
-        let now = Instant::now();
+        let now = (self.now)();
         let pkt_deltas = self.packet_source.take_packet_deltas();
 
         let spare = self.spares.borrow_mut().pop();

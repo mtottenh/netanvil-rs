@@ -23,6 +23,10 @@
 //! - [`fast_open_outcome`] / [`classify_fast_open`] -- what became of a
 //!   connection opened with TCP Fast Open.
 
+// What time it is and every wait come from netanvil-clock, so that tests can put
+// the threads of this crate on a simulated clock. clippy.toml lists the calls.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod attempt;
 mod buffer;
 mod connect;

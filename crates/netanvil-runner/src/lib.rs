@@ -155,6 +155,69 @@ impl Hooks {
         self.event_recorder = Some(factory);
         self
     }
+
+    /// What was connected, for something that stands in for a running test and
+    /// has to serve the same connections, as the stand-in of a test does.
+    pub fn into_parts(self) -> HookParts {
+        // All of them by name, so that a new hook cannot be forgotten here.
+        let Hooks {
+            on_progress,
+            commands,
+            keep_in_flight_limit,
+            pushed_signals,
+            ready,
+            start_gate,
+            send_permit,
+            on_window,
+            on_drain,
+            on_layout,
+            workers_observer,
+            event_recorder,
+        } = self;
+        HookParts {
+            on_progress,
+            commands,
+            keep_in_flight_limit,
+            pushed_signals,
+            ready,
+            start_gate,
+            send_permit,
+            on_window,
+            on_drain,
+            on_layout,
+            workers_observer,
+            event_recorder,
+        }
+    }
+}
+
+/// The connections of [`Hooks`], each as the method of the same name took it.
+/// `None` for one that was not made.
+pub struct HookParts {
+    /// See [`Hooks::on_progress`].
+    pub on_progress: Option<netanvil_core::ProgressCallback>,
+    /// See [`Hooks::commands`].
+    pub commands: Option<flume::Receiver<WorkerCommand>>,
+    /// See [`Hooks::keep_in_flight_limit`].
+    pub keep_in_flight_limit: bool,
+    /// See [`Hooks::pushed_signals`].
+    pub pushed_signals: Option<netanvil_core::SignalSourceFn>,
+    /// See [`Hooks::ready`].
+    pub ready: Option<flume::Sender<()>>,
+    /// See [`Hooks::start_gate`].
+    pub start_gate: Option<flume::Receiver<Placement>>,
+    /// See [`Hooks::send_permit`].
+    pub send_permit: Option<SendPermit>,
+    /// See [`Hooks::on_window`].
+    pub on_window: Option<netanvil_core::WindowCallback>,
+    /// See [`Hooks::on_drain`]: every one, in the order in which they were connected.
+    pub on_drain: Vec<Box<dyn FnOnce()>>,
+    /// See [`Hooks::on_layout`].
+    pub on_layout: Option<netanvil_core::LayoutCallback>,
+    /// See [`Hooks::watch_workers`].
+    pub workers_observer: Option<Box<dyn WorkersObserver>>,
+    /// See [`Hooks::event_recorder`].
+    pub event_recorder: Option<EventRecorderFactory>,
 }
 
 /// Prepare and run a test, blocking until it completes.

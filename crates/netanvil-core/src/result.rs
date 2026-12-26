@@ -132,7 +132,7 @@ pub struct TestResult {
 
 impl TestResult {
     /// `duration` is the time during which the requests of `total` were due.
-    pub(crate) fn new(
+    pub fn new(
         total: &AggregateMetrics,
         duration: Duration,
         workers: usize,

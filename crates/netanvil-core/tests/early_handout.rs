@@ -1,28 +1,58 @@
 //! Requests are handed to the workers before they are due. Whatever happens in
 //! between, each one that was due has to be in the result, once.
+//!
+//! The engine runs on the thread of the test, on a simulated clock
+//! (`netanvil_clock::sim`): the timer thread and the workers are tasks of that
+//! thread. A worker is stuck when its executor keeps the thread, which there
+//! means that this worker computes for so long while the others go on. So it
+//! is known when each request is handed out and started, and what the tests
+//! count is exact. Only the last test is about what the machine does itself,
+//! and on the real clock.
 
 mod common;
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use common::http_test;
+use netanvil_clock::sim::Sim;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_types::{
     ExecutionResult, HttpRequestSpec, RateConfig, RequestContext, RequestExecutor, SchedulerConfig,
-    TestConfig, TimingBreakdown,
+    TestConfig, TimingBreakdown, WorkerDrops,
 };
 
-/// Answers at once. Blocks the whole worker 0 once, from the first request that
-/// is due after `block.0` on.
+/// A request that an executor got. The times are from when the first request
+/// of all was due, which is the start of the schedule unless that is random.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    worker: usize,
+    due: Duration,
+    /// When its worker took it.
+    started: Duration,
+    /// How long before it was due the timer handed it out.
+    lead: Duration,
+}
+
+/// What the executors of all workers share.
+#[derive(Default)]
+struct Seen {
+    /// When the first request was due.
+    first: OnceLock<Instant>,
+    has_blocked: AtomicBool,
+    too_early: AtomicU64,
+    starts: Mutex<Vec<Start>>,
+}
+
+/// Answers at once. Keeps the whole worker 0 busy once, from the first request
+/// that is due after `block.0` on.
 struct Blocking {
     block: Option<(Duration, Duration)>,
-    first: Arc<std::sync::OnceLock<Instant>>,
-    has_blocked: Arc<AtomicBool>,
-    too_early: Arc<AtomicU64>,
-    /// When the last request of worker 1 was due, in ns after the first of all.
-    last_of_worker_1: Arc<AtomicU64>,
+    seen: Arc<Seen>,
 }
 
 impl RequestExecutor for Blocking {
@@ -30,19 +60,23 @@ impl RequestExecutor for Blocking {
     type PacketSource = netanvil_types::NoopPacketSource;
 
     async fn execute(&self, _spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
-        let first = *self.first.get_or_init(|| context.intended_time);
-        if Instant::now() < context.intended_time || context.actual_time < context.intended_time {
-            self.too_early.fetch_add(1, Ordering::Relaxed);
+        let seen = &self.seen;
+        let due = context.intended_time;
+        let first = *seen.first.get_or_init(|| due);
+        if netanvil_clock::now() < due || context.actual_time < due {
+            seen.too_early.fetch_add(1, Ordering::Relaxed);
         }
-        if context.core_id == 1 {
-            let due = context.intended_time.saturating_duration_since(first);
-            self.last_of_worker_1
-                .fetch_max(due.as_nanos() as u64, Ordering::Relaxed);
-        }
+        seen.starts.lock().unwrap().push(Start {
+            worker: context.core_id,
+            due: due.saturating_duration_since(first),
+            started: context.actual_time.saturating_duration_since(first),
+            lead: due.saturating_duration_since(context.sent_time),
+        });
         if let Some((after, length)) = self.block {
-            let is_time = context.core_id == 0 && context.intended_time >= first + after;
-            if is_time && !self.has_blocked.swap(true, Ordering::Relaxed) {
-                std::thread::sleep(length);
+            let is_time = context.core_id == 0 && due >= first + after;
+            if is_time && !seen.has_blocked.swap(true, Ordering::Relaxed) {
+                // In a task of a simulation, the worker computes for so long.
+                netanvil_clock::blocking::sleep(length);
             }
         }
         ExecutionResult {
@@ -76,60 +110,68 @@ fn two_workers(rps: f64, duration: Duration) -> TestConfig {
 
 struct Outcome {
     result: TestResult,
-    /// The highest number of drops that the progress has shown while it ran.
-    shown_drops: u64,
-    last_of_worker_1: Duration,
+    /// The drops that the progress has shown while the test ran, tick by tick.
+    shown_drops: Vec<u64>,
+    /// In the order in which the executors got them.
+    starts: Vec<Start>,
+    /// How long the engine ran, by the clock of the thread.
+    took: Duration,
 }
 
-/// Runs the test, and sends the commands at their times after it was started.
+/// Runs the test on the clock that this thread has.
+fn run_engine(
+    config: TestConfig,
+    block: Option<(Duration, Duration)>,
+    commands: flume::Receiver<WorkerCommand>,
+) -> Outcome {
+    let seen = Arc::new(Seen::default());
+    let executor = {
+        let seen = seen.clone();
+        move |_| Blocking {
+            block,
+            seen: seen.clone(),
+        }
+    };
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    let ticks = shown.clone();
+    let before = netanvil_clock::now();
+    let result = http_test(config, executor)
+        .external_commands(commands)
+        .on_progress(move |update| ticks.borrow_mut().push(update.backpressure_drops))
+        .run()
+        .unwrap();
+    let took = netanvil_clock::since(before);
+    assert_eq!(
+        seen.too_early.load(Ordering::Relaxed),
+        0,
+        "requests before their time"
+    );
+    let starts = seen.starts.lock().unwrap().clone();
+    Outcome {
+        result,
+        shown_drops: shown.take(),
+        starts,
+        took,
+    }
+}
+
+/// Runs the test on a simulated clock of its own, and sends the commands at
+/// their times after it was started.
 fn run(
     config: TestConfig,
     block: Option<(Duration, Duration)>,
     commands: Vec<(Duration, WorkerCommand)>,
 ) -> Outcome {
-    let too_early = Arc::new(AtomicU64::new(0));
-    let last_of_worker_1 = Arc::new(AtomicU64::new(0));
-    let executor = {
-        let (too_early, last_of_worker_1) = (too_early.clone(), last_of_worker_1.clone());
-        let (first, has_blocked) = (Arc::default(), Arc::default());
-        move |_| Blocking {
-            block,
-            first: Arc::clone(&first),
-            has_blocked: Arc::clone(&has_blocked),
-            too_early: too_early.clone(),
-            last_of_worker_1: last_of_worker_1.clone(),
-        }
-    };
+    let sim = Sim::start();
+    // Kept open for as long as the test may need it.
     let (command_tx, command_rx) = flume::unbounded();
-    let sender = std::thread::spawn(move || {
-        let start = Instant::now();
-        for (at, command) in commands {
-            std::thread::sleep(at.saturating_sub(start.elapsed()));
+    for (at, command) in commands {
+        let command_tx = command_tx.clone();
+        sim.at(at, move || {
             let _ = command_tx.send(command);
-        }
-        // Kept open for as long as the test may need it.
-        command_tx
-    });
-    let shown = Arc::new(AtomicU64::new(0));
-    let seen = shown.clone();
-    let result = http_test(config, executor)
-        .external_commands(command_rx)
-        .on_progress(move |update| {
-            seen.fetch_max(update.backpressure_drops, Ordering::Relaxed);
-        })
-        .run()
-        .unwrap();
-    drop(sender.join());
-    assert_eq!(
-        too_early.load(Ordering::Relaxed),
-        0,
-        "requests before their time"
-    );
-    Outcome {
-        result,
-        shown_drops: shown.load(Ordering::Relaxed),
-        last_of_worker_1: Duration::from_nanos(last_of_worker_1.load(Ordering::Relaxed)),
+        });
     }
+    run_engine(config, block, command_rx)
 }
 
 /// Requests with any outcome.
@@ -140,17 +182,62 @@ fn all(result: &TestResult) -> u64 {
         + result.saturation.in_flight_drops
 }
 
+/// The requests that were not started when they were due: their worker, when
+/// they were due, and when they were started.
+fn late(starts: &[Start]) -> Vec<(usize, Duration, Duration)> {
+    let late = starts.iter().filter(|start| start.started != start.due);
+    late.map(|start| (start.worker, start.due, start.started))
+        .collect()
+}
+
+/// When the requests that a worker has started were due.
+fn due(starts: &[Start], worker: usize) -> Vec<Duration> {
+    let own = starts.iter().filter(|start| start.worker == worker);
+    own.map(|start| start.due).collect()
+}
+
 const SECOND: Duration = Duration::from_secs(1);
+
+/// The schedule starts this long after the engine, which is ready at once: its
+/// `START_LEAD`.
+const START: Duration = Duration::from_millis(5);
+
+/// What a worker takes to end when it has nothing left to do: `CLOSE_TURNS`
+/// times `CLOSE_TURN` of the worker.
+const CLOSING: Duration = Duration::from_millis(20);
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+fn us(n: u64) -> Duration {
+    Duration::from_micros(n)
+}
+
+/// The timer wakes up a millisecond before a request is due, and has a round
+/// every 250 us from then on. A round hands out what is due less than a
+/// millisecond later. So a request that the timer has waited for is handed out
+/// in the second round, 750 us before it is due. At the highest rate here, one
+/// is due every 50 us, the rounds never end, and each one hands out five.
 #[test]
 fn every_request_that_was_due_is_counted_at_any_rate() {
-    for (rps, due) in [(3.0, 6), (500.0, 1000), (20_000.0, 40_000)] {
-        let result = run(two_workers(rps, 2 * SECOND), None, vec![]).result;
-        assert_eq!(all(&result), due, "at {rps}: {result:?}");
+    for (rps, due, leads, mean_lead) in [
+        (3.0, 6, vec![750], 750_000),
+        (500.0, 1000, vec![750], 750_000),
+        (20_000.0, 40_000, vec![750, 800, 850, 900, 950], 850_000),
+    ] {
+        let outcome = run(two_workers(rps, 2 * SECOND), None, vec![]);
+        let result = &outcome.result;
+        assert_eq!(result.total_requests, due, "at {rps}: {result:?}");
+        assert_eq!(all(result), due, "at {rps}: {result:?}");
+        // Each one was started at the instant at which it was due.
+        assert_eq!(late(&outcome.starts), [], "at {rps}");
+        let seen: BTreeSet<_> = outcome.starts.iter().map(|start| start.lead).collect();
+        assert_eq!(seen, leads.into_iter().map(us).collect(), "at {rps}");
+        // The result tells the reserve that the timer had.
+        let info = &result.saturation;
+        assert_eq!(info.handout_lead_mean_ns, Some(mean_lead), "at {rps}");
+        assert_eq!(info.scheduling_delay_max_ns, 0, "at {rps}");
     }
 }
 
@@ -160,73 +247,146 @@ fn poisson_schedules_are_the_same_whenever_requests_are_handed_out() {
         scheduler: SchedulerConfig::Poisson { seed: Some(7) },
         ..two_workers(2000.0, SECOND)
     };
-    let first = run(config(), None, vec![]).result;
-    let second = run(config(), Some((ms(300), ms(50))), vec![]).result;
-    assert_eq!(all(&first), all(&second));
-    assert!((1800..2200).contains(&all(&first)));
+    let first = run(config(), None, vec![]);
+    let second = run(config(), Some((ms(300), ms(50))), vec![]);
+    // The mean is 2000. Which number it is depends on the seed only, and on
+    // the generator of random numbers (`SmallRng` of a 64-bit machine).
+    assert_eq!(first.result.total_requests, 1983);
+    assert_eq!(all(&first.result), 1983);
+    assert_eq!(second.result.total_requests, 1983);
+    assert_eq!(all(&second.result), 1983);
+    // Not only as many: the same.
+    let schedule = due(&first.starts, 0);
+    assert_eq!(due(&second.starts, 0), schedule);
+    assert_eq!(due(&second.starts, 1), due(&first.starts, 1));
+
+    // They differ in when the requests were started. Those that were due while
+    // the worker was stuck had been handed out, and waited until it was free.
+    assert_eq!(late(&first.starts), []);
+    let stuck_at = *schedule.iter().find(|due| **due >= ms(300)).unwrap();
+    let free_at = stuck_at + ms(50);
+    // Not the one that the worker was stuck with.
+    let meanwhile = |due: &&Duration| stuck_at < **due && **due < free_at;
+    let waited = schedule.iter().filter(meanwhile);
+    let waited: Vec<_> = waited.map(|due| (0, *due, free_at)).collect();
+    assert_eq!(late(&second.starts), waited);
+    // The worker has 1000 per second on average. As above.
+    assert_eq!(waited.len(), 53);
 }
 
+/// Each worker has a request every 200 us.
 #[test]
 fn nothing_is_lost_while_a_worker_is_stuck() {
-    // For the longer one, the channel is too small: 1500 of its requests are due.
-    for (block, may_drop) in [(ms(50), false), (ms(300), true)] {
+    let stuck_for = |block| {
         let config = two_workers(10_000.0, 2 * SECOND);
-        let result = run(config, Some((ms(500), block)), vec![]).result;
-        assert_eq!(all(&result), 20_000, "{result:?}");
-        // At least what did not fit. A busy machine can add to it.
-        let least = if may_drop { 1500 - 1100 } else { 0 };
-        assert!(result.saturation.backpressure_drops >= least, "{result:?}");
-    }
+        run(config, Some((ms(500), block)), vec![])
+    };
+    let outcome = stuck_for(ms(50));
+    let result = &outcome.result;
+    assert_eq!(result.total_requests, 20_000, "{result:?}");
+    assert_eq!(all(result), 20_000, "{result:?}");
+    // The 249 that are due meanwhile wait for the worker, and are started when
+    // it is free again. The next one is due at that instant.
+    let waited = (1..250).map(|i| (0, ms(500) + i * us(200), ms(550)));
+    let waited: Vec<_> = waited.collect();
+    assert_eq!(late(&outcome.starts), waited);
+
+    // For the longer one, the channel is too small: 1500 of its requests are due.
+    let outcome = stuck_for(ms(300));
+    let result = &outcome.result;
+    assert_eq!(all(result), 20_000, "{result:?}");
+    // 1025 of them wait for the worker: the next one, which it has taken out
+    // already, and a full channel.
+    let waited = (1..=1025).map(|i| (0, ms(500) + i * us(200), ms(800)));
+    let mut waited: Vec<_> = waited.collect();
+    // The timer drops the others when they are due. The last one is due at the
+    // instant at which the worker is free again. The timer has a round then,
+    // and its turn comes first.
+    assert_eq!(result.saturation.backpressure_drops, 1500 - 1025);
+    assert_eq!(result.total_requests, 20_000 - 475);
+    // In that round, the channel is still full for the request that is due
+    // 200 us later. It is kept for the next round, which is 250 us later.
+    waited.push((0, ms(800) + us(200), ms(800) + us(250)));
+    assert_eq!(late(&outcome.starts), waited);
 }
 
+/// The worker has 1001 of its 20,000 requests behind it when it gets stuck,
+/// and 1025 more are waiting for it when its channel is full.
 #[test]
 fn drops_are_visible_while_the_worker_is_still_stuck() {
     let config = two_workers(10_000.0, 4 * SECOND);
     // Until after the test. Only the timer knows what happens to its requests.
     let outcome = run(config, Some((ms(200), ms(4500))), vec![]);
-    assert_eq!(all(&outcome.result), 40_000, "{:?}", outcome.result);
-    let shown = outcome.shown_drops;
-    assert!(shown > 5_000, "{shown}");
-    // The other one can only drop some if this machine is very busy.
-    let saturation = &outcome.result.saturation;
+    let result = &outcome.result;
+    assert_eq!(all(result), 40_000, "{result:?}");
+    // The progress shows each second what the timer has dropped: all others
+    // that were due for this worker until then. That includes the one that is
+    // due at that instant, unless the test is over then.
+    let shown = [5001, 10_001, 15_001, 20_000].map(|due| due - 1001 - 1025);
+    assert_eq!(outcome.shown_drops, shown);
+    // The other worker has dropped nothing.
+    let saturation = &result.saturation;
+    assert_eq!(saturation.backpressure_drops, 17_974);
     assert_eq!(saturation.workers_behind, Some(1), "{saturation:?}");
-    let worst = &saturation.worst_workers[0];
-    assert_eq!(worst.worker, 0);
-    assert_eq!(worst.requests_due, 20_000);
-    assert!(worst.backpressure_drops > 5_000, "{saturation:?}");
+    let worst = WorkerDrops {
+        worker: 0,
+        cpu: None,
+        requests_due: 20_000,
+        backpressure_drops: 17_974,
+    };
+    assert_eq!(saturation.worst_workers, [worst]);
+
+    // The worker is free 700 ms after the test, and sends what has waited for
+    // it. The engine has waited for that.
+    assert_eq!(result.total_requests, 20_000 + 1001 + 1025);
+    let waited = (1..=1025).map(|i| (0, ms(200) + i * us(200), ms(4700)));
+    let waited: Vec<_> = waited.collect();
+    assert_eq!(late(&outcome.starts), waited);
+    assert_eq!(outcome.took, START + ms(4700) + CLOSING);
 }
 
-/// When the test stops is not known exactly, but the last request of the worker
-/// that is not stuck shows it. As many are due for the other one.
-///
-/// If that worker is late when the test is stopped, it abandons its last requests
-/// and does not show the end. Then only the lower limit is certain, and there is
-/// another run.
+/// The two workers have a request every 250 us in turn, worker 0 first. The
+/// test is stopped 1495 ms after the first one. What the timer has handed out
+/// by then counts: its last round was 250 us before, and handed out the
+/// request that was due 750 us later.
 #[test]
 fn a_stop_while_a_worker_is_stuck_loses_nothing() {
-    // A stuck worker abandons what fits into its channel, and the next request, which
-    // it has already taken out.
-    for (block, abandoned) in [(None, 0), (Some((ms(500), ms(2000))), 1025)] {
-        let mut is_certain = false;
-        for _ in 0..20 {
-            let config = two_workers(4_000.0, 60 * SECOND);
-            let outcome = run(config, block, vec![(ms(1500), WorkerCommand::Stop)]);
-            let of_one = 2_000.0 * outcome.last_of_worker_1.as_secs_f64();
-            let result = &outcome.result;
-            // Differs from a whole number only by a rounding error.
-            let more = (all(result) as f64 - 2.0 * of_one).round();
-            // One of each at the start and at the end.
-            assert!(more >= -3.0, "{more} more, {result:?}");
-            is_certain = result.abandoned_requests <= abandoned;
-            if is_certain {
-                assert!(more <= 3.0, "{more} more, {result:?}");
-                break;
-            }
-        }
-        assert!(is_certain, "this machine is too busy to tell");
-    }
+    let stopped = |block| {
+        let config = two_workers(4_000.0, 60 * SECOND);
+        run(config, block, vec![(ms(1500), WorkerCommand::Stop)])
+    };
+    let outcome = stopped(None);
+    let result = &outcome.result;
+    // All until 500 us after the stop, when the last one is due for worker 0.
+    assert_eq!(due(&outcome.starts, 0).last(), Some(&us(1_495_500)));
+    assert_eq!(due(&outcome.starts, 1).last(), Some(&us(1_495_250)));
+    assert_eq!(result.total_requests, 2992 + 2991, "{result:?}");
+    assert_eq!(all(result), 2992 + 2991, "{result:?}");
+    assert_eq!(late(&outcome.starts), []);
+    assert_eq!(outcome.took, START + us(1_495_500) + CLOSING);
+
+    // Worker 0 is stuck from 500 ms on, until after the stop.
+    let outcome = stopped(Some((ms(500), ms(2000))));
+    let result = &outcome.result;
+    // For the other worker, nothing is different.
+    assert_eq!(due(&outcome.starts, 1).len(), 2991);
+    assert_eq!(due(&outcome.starts, 0).len(), 1001);
+    assert_eq!(result.total_requests, 2991 + 1001, "{result:?}");
+    // A stuck worker abandons what fits into its channel, and the next request,
+    // which it has already taken out.
+    assert_eq!(result.abandoned_requests, 1025, "{result:?}");
+    // The timer has dropped the others that were due before the stop: one
+    // every 500 us from 1013 ms on.
+    assert_eq!(result.saturation.backpressure_drops, 964, "{result:?}");
+    // Nothing was handed out early to a worker whose channel is full. So the
+    // two that were due for it at the stop and after it are not part of the
+    // test.
+    assert_eq!(all(result), 2991 + 2990, "{result:?}");
+    // The engine has waited for the worker to say what it has abandoned.
+    assert_eq!(outcome.took, START + ms(2500) + CLOSING);
 }
 
+/// Each worker has a request every 5 ms.
 #[test]
 fn a_stuck_worker_sends_the_rest_if_the_load_ended_elsewhere() {
     let config = TestConfig {
@@ -234,10 +394,18 @@ fn a_stuck_worker_sends_the_rest_if_the_load_ended_elsewhere() {
         ..two_workers(400.0, 60 * SECOND)
     };
     let end = vec![(ms(1500), WorkerCommand::EndLoad)];
-    let result = run(config, Some((ms(500), ms(2000))), end).result;
+    let outcome = run(config, Some((ms(500), ms(2000))), end);
+    let result = &outcome.result;
     assert_eq!((result.abandoned_requests, &result.incomplete), (0, &None));
-    // Everything until the end, also that of the worker that was stuck.
-    assert!(result.total_requests >= 550, "{result:?}");
+    // Everything until the end, 1495 ms after the first request, also that of
+    // the worker that was stuck. Its request that was due at the end had been
+    // handed out. The next one of the other worker would have been due 2.5 ms
+    // later.
+    assert_eq!(result.total_requests, 300 + 299, "{result:?}");
+    // The worker has sent the rest when it was free again.
+    let waited: Vec<_> = (101..300).map(|i| (0, i * ms(5), ms(2500))).collect();
+    assert_eq!(late(&outcome.starts), waited);
+    assert_eq!(outcome.took, START + ms(2500) + CLOSING);
 }
 
 #[test]
@@ -247,7 +415,13 @@ fn a_limited_number_of_requests_is_exact_even_if_a_worker_is_stuck() {
         ..two_workers(10_000.0, 60 * SECOND)
     };
     let result = run(config, Some((ms(200), ms(300))), vec![]).result;
-    assert_eq!(result.total_requests + result.abandoned_requests, 6_000);
+    assert_eq!(result.total_requests, 6_000, "{result:?}");
+    assert_eq!(result.abandoned_requests, 0, "{result:?}");
+    // What the timer has dropped is not one of them: of the 1500 that were due
+    // while the worker was stuck, those that did not wait for it.
+    assert_eq!(result.saturation.backpressure_drops, 1500 - 1025);
+    // So it took as long as 6475 requests take.
+    assert_eq!(result.duration, us(647_500));
 }
 
 #[test]
@@ -256,7 +430,10 @@ fn the_reserve_of_the_timer_and_the_price_of_spinning_are_in_the_result() {
         spin,
         ..two_workers(200.0, SECOND)
     };
-    let result = run(config(false), None, vec![]).result;
+    // Kept open for as long as the test may need it.
+    let (_command_tx, command_rx) = flume::unbounded();
+    let on_this_machine = |spin| run_engine(config(spin), None, command_rx.clone()).result;
+    let result = on_this_machine(false);
     let info = &result.saturation;
     assert_eq!(info.spin_ratio, 0.0);
     assert!(info.handout_lead_mean_ns.unwrap() <= 1_000_000);
@@ -268,6 +445,6 @@ fn the_reserve_of_the_timer_and_the_price_of_spinning_are_in_the_result() {
     );
     assert_eq!(result.workers, 2);
     // Two requests per 10 ms and at most 0.1 ms each, for both workers.
-    let result = run(config(true), None, vec![]).result;
+    let result = on_this_machine(true);
     assert!(result.saturation.spin_ratio < 0.05, "{result:?}");
 }

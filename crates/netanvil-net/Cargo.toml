@@ -9,6 +9,7 @@ description = "Shared per-core connection layer for netanvil-rs protocol executo
 
 [dependencies]
 netanvil-types = { workspace = true }
+netanvil-clock = { workspace = true }
 netanvil-sampling = { workspace = true }
 compio = { workspace = true }
 libc = { workspace = true }
@@ -19,5 +20,10 @@ socket2 = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+netanvil-clock = { workspace = true, features = ["sim"] }
 futures = { workspace = true }
 netanvil-topology = { workspace = true }
+
+# Denied in the library, see clippy.toml. Tests may use the real clock.
+[lints.clippy]
+disallowed_methods = "allow"

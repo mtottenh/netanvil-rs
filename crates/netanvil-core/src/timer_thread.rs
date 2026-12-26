@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use netanvil_clock::owned;
+
 use crate::breaks::Breaks;
 use crate::command::{ScheduledRequest, TimerCommand, WorkerControl};
 use crate::scheduler::is_valid_rate;
@@ -194,7 +196,7 @@ struct Budget {
 impl SendPermit {
     pub fn unlimited() -> Self {
         Self {
-            created: Instant::now(),
+            created: netanvil_clock::now(),
             expires: Arc::new(AtomicU64::new(u64::MAX)),
             budget: Arc::new(Budget {
                 allowed: AtomicU64::new(u64::MAX),
@@ -228,7 +230,7 @@ impl SendPermit {
     }
 
     pub fn has_expired(&self) -> bool {
-        Instant::now() >= self.expires()
+        netanvil_clock::now() >= self.expires()
     }
 
     /// Allow this many requests in total, including those already sent, but not
@@ -236,6 +238,13 @@ impl SendPermit {
     /// without sending.
     pub fn allow_requests(&self, total: u64) {
         self.budget.allowed.store(total, Ordering::Relaxed);
+    }
+
+    /// How many requests are allowed in total, see
+    /// [`allow_requests`](Self::allow_requests). `None` = as many as are due.
+    pub fn allowed_requests(&self) -> Option<u64> {
+        let allowed = self.budget.allowed.load(Ordering::Relaxed);
+        (allowed != u64::MAX).then_some(allowed)
     }
 
     /// Whether all requests that are allowed have been sent.
@@ -292,7 +301,7 @@ impl SendPermit {
 /// Handle for the coordinator to communicate with the timer thread.
 pub struct TimerThreadHandle {
     pub command_tx: flume::Sender<TimerCommand>,
-    pub thread: Option<std::thread::JoinHandle<()>>,
+    pub thread: Option<netanvil_clock::thread::JoinHandle>,
     /// The coordinator reads these each tick.
     pub stats: TimerStats,
 }
@@ -388,6 +397,23 @@ pub fn timer_loop_with_permit(
     permit: Option<SendPermit>,
     breaks: Breaks,
 ) {
+    netanvil_clock::run_owned(timer_task(
+        schedulers, workers, cmd_rx, stats, permit, breaks,
+    ));
+}
+
+/// [`timer_loop_with_permit`] as a future that only waits through
+/// [`netanvil_clock::owned`]. On a thread of its own those waits keep the
+/// thread, and the future is done when it has been polled once. As a task of a
+/// simulation it lets the other threads of the engine go on while it waits.
+pub async fn timer_task(
+    schedulers: Vec<Box<dyn RequestScheduler>>,
+    workers: Vec<WorkerLink>,
+    cmd_rx: flume::Receiver<TimerCommand>,
+    stats: TimerStats,
+    permit: Option<SendPermit>,
+    breaks: Breaks,
+) {
     assert_eq!(schedulers.len(), workers.len(), "one scheduler per worker");
     assert_eq!(stats.workers.len(), workers.len(), "counters per worker");
     tracing::info!(num_workers = workers.len(), "timer thread starting");
@@ -398,14 +424,14 @@ pub fn timer_loop_with_permit(
         heap: BinaryHeap::new(),
         rate_per_worker: None,
         settled_until: None,
-        next_round: Instant::now(),
+        next_round: netanvil_clock::now(),
         held_back: Vec::new(),
         stats,
         drops: 0,
         permit,
         breaks,
     };
-    let end = timer.run(&cmd_rx);
+    let end = timer.run(&cmd_rx).await;
 
     let total = timer.stats.total();
     tracing::info!(
@@ -415,9 +441,9 @@ pub fn timer_loop_with_permit(
         "timer loop finished, stopping workers"
     );
     timer.broadcast(|| match end {
-        End::ScheduleComplete | End::Stopped | End::Expired => {
-            WorkerControl::Stop { at: Instant::now() }
-        }
+        End::ScheduleComplete | End::Stopped | End::Expired => WorkerControl::Stop {
+            at: netanvil_clock::now(),
+        },
         End::Aborted => WorkerControl::Abort,
     });
 }
@@ -465,7 +491,7 @@ struct Timer {
 }
 
 impl Timer {
-    fn run(&mut self, cmd_rx: &flume::Receiver<TimerCommand>) -> End {
+    async fn run(&mut self, cmd_rx: &flume::Receiver<TimerCommand>) -> End {
         self.rebuild_heap();
         let mut commands_open = true;
 
@@ -474,7 +500,7 @@ impl Timer {
                 return end;
             }
 
-            let wait = self.next_wait(Instant::now());
+            let wait = self.next_wait(netanvil_clock::now());
             let sleep_until = match wait {
                 Wait::Complete => return End::ScheduleComplete,
                 Wait::Event(t) => {
@@ -484,7 +510,7 @@ impl Timer {
                 Wait::Idle(until) => until,
             };
 
-            match wait_for_command(cmd_rx, sleep_until, &mut commands_open) {
+            match wait_for_command(cmd_rx, sleep_until, &mut commands_open).await {
                 Waited::Command(cmd) => {
                     let commands = std::iter::once(cmd).chain(cmd_rx.try_iter());
                     if let Some(end) = self.handle_commands(commands) {
@@ -510,7 +536,7 @@ impl Timer {
     /// after a while, so that commands get their turn even if the schedule asks
     /// for more than this thread can do.
     fn hand_out(&mut self) {
-        let start = Instant::now();
+        let start = netanvil_clock::now();
         self.next_round = start + ROUND;
         let expires = self.permit.as_ref().map(SendPermit::expires);
         let horizon = expires.map_or(start + HANDOUT_LEAD, |end| end.min(start + HANDOUT_LEAD));
@@ -518,7 +544,7 @@ impl Timer {
             if t >= horizon {
                 break;
             }
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             if now >= self.next_round || expires.is_some_and(|end| now >= end) {
                 self.next_round = now;
                 break;
@@ -541,7 +567,7 @@ impl Timer {
     /// sent.
     fn drop_unsent(&mut self) {
         let end = self.permit.as_ref().map(SendPermit::expires);
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         self.drop_overdue(end.map_or(now, |end| end.min(now)));
     }
 
@@ -592,7 +618,7 @@ impl Timer {
         let mut rate_deadline = None;
         for command in commands {
             let rate_deadline =
-                *rate_deadline.get_or_insert_with(|| Instant::now() + RATE_FLUSH_TIMEOUT);
+                *rate_deadline.get_or_insert_with(|| netanvil_clock::now() + RATE_FLUSH_TIMEOUT);
             if let Some(end) = self.handle_command(command, rate_deadline) {
                 return Some(end);
             }
@@ -616,7 +642,7 @@ impl Timer {
         }
         // Other workers have got theirs up to `settled`. One whose channel is
         // full has not, and must not get other requests for the same time now.
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         let handed_out = self.settled_until.map(|t| t.min(now + HANDOUT_LEAD));
         self.flush_overdue(
             handed_out.map_or(at.min(now), |t| t.max(at.min(now))),
@@ -652,7 +678,7 @@ impl Timer {
                 None
             }
             TimerCommand::Stop { at } => {
-                let now = Instant::now();
+                let now = netanvil_clock::now();
                 self.flush_overdue(at.min(now), now + STOP_FLUSH_TIMEOUT);
                 Some(End::Stopped)
             }
@@ -670,7 +696,7 @@ impl Timer {
             if t >= until {
                 return;
             }
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             if now >= deadline || self.has_expired() {
                 break;
             }
@@ -785,7 +811,7 @@ impl Timer {
         let Some(permit) = self.permit.as_ref().filter(|p| p.is_used_up()) else {
             return;
         };
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         permit.exceeded(match self.next_wait(now) {
             // Not before now, if the schedule is behind.
             Wait::Event(next) | Wait::Idle(Some(next)) => next.max(now),
@@ -802,20 +828,25 @@ enum Waited {
 }
 
 /// Sleep until `deadline`, or until a command arrives.
-fn wait_for_command(
+async fn wait_for_command(
     cmd_rx: &flume::Receiver<TimerCommand>,
     deadline: Option<Instant>,
     commands_open: &mut bool,
 ) -> Waited {
-    if deadline.is_some_and(|d| d <= Instant::now()) {
+    if deadline.is_some_and(|d| d <= netanvil_clock::now()) {
+        // Behind, so there is nothing to wait for. On a simulated clock the
+        // other threads are tasks of this one, and now get the time that this
+        // one has used. A real clock is always where the thread is.
+        netanvil_clock::catch_up().await;
         return Waited::Elapsed;
     }
     if *commands_open {
         let received = match deadline {
-            Some(d) => cmd_rx.recv_deadline(d),
-            None => cmd_rx
-                .recv()
-                .map_err(|_| flume::RecvTimeoutError::Disconnected),
+            Some(d) => owned::recv_deadline(cmd_rx, d).await,
+            None => {
+                let received = owned::recv(cmd_rx).await;
+                received.map_err(|_| flume::RecvTimeoutError::Disconnected)
+            }
         };
         match received {
             Ok(cmd) => return Waited::Command(cmd),
@@ -827,7 +858,7 @@ fn wait_for_command(
     }
     match deadline {
         Some(d) => {
-            std::thread::sleep(d.saturating_duration_since(Instant::now()));
+            owned::sleep_until(d).await;
             Waited::Elapsed
         }
         None => Waited::Forever,

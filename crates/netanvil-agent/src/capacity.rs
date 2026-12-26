@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use netanvil_types::parse::format_duration;
 use netanvil_types::{PluginLimits, TestConfig};
 
+use crate::clock::now;
+
 /// The longest load timeout that a test may ask for, unless the operator decides
 /// otherwise: as long as an agent waits for the start of a test.
 pub const MAX_PLUGIN_LOAD_TIMEOUT: Duration = netanvil_proto::AGENT_START_TIMEOUT;
@@ -103,7 +105,7 @@ const GRACE: Duration = Duration::from_secs(5);
 
 impl LoadingThread {
     pub fn new(thread: JoinHandle<()>, load_timeout: Duration) -> Self {
-        let due = Instant::now() + load_timeout + GRACE;
+        let due = now() + load_timeout + GRACE;
         Self { thread, due }
     }
 
@@ -116,7 +118,7 @@ impl LoadingThread {
 /// of a new test. A single one is tolerated until it is overdue, but they must
 /// not pile up.
 pub(crate) fn stuck<'a>(abandoned: impl Iterator<Item = &'a LoadingThread>) -> usize {
-    let now = Instant::now();
+    let now = now();
     let (mut running, mut overdue) = (0, 0);
     for thread in abandoned.filter(|thread| thread.is_running()) {
         running += 1;

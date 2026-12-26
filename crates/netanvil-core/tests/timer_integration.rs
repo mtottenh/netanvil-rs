@@ -1,25 +1,44 @@
 //! End-to-end integration tests for the timer thread + I/O worker architecture.
 //!
 //! These tests wire up the full architecture (timer thread dispatching to
-//! I/O workers on compio runtimes) without using run_test() — they construct
-//! the components directly. This validates the architecture independent of
-//! the engine wiring.
+//! I/O workers with event loops of their own) without using run_test() — they
+//! construct the components directly. This validates the architecture
+//! independent of the engine wiring.
+//!
+//! The threads are started as the engine starts them, through
+//! `netanvil_clock::thread`. The thread of the test is on a simulated clock
+//! (`netanvil_clock::sim`), so they are tasks of that thread and run while it
+//! waits for them. The tests take no time, and what they count is exact.
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use netanvil_clock::sim::{self, Sim};
+use netanvil_clock::thread::{self, JoinHandle, Outcome};
 use netanvil_core::io_worker::{io_worker_loop, WorkerMetrics};
 use netanvil_core::timer_thread::{self, WorkerLink, FIRE_CHANNEL_CAPACITY};
-use netanvil_core::{ConstantRateScheduler, ScheduledRequest, TimerCommand};
+use netanvil_core::{Breaks, ConstantRateScheduler, ScheduledRequest, TimerCommand};
 use netanvil_http::{NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     EventRecorder, ExecutionResult, HttpRequestSpec, MetricsSnapshot, NoopEventRecorder,
     RequestContext, RequestExecutor, RequestScheduler, TimingBreakdown,
 };
+
+fn secs(secs: u64) -> Duration {
+    Duration::from_secs(secs)
+}
+
+fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+/// What a worker takes to end after its last snapshot: `CLOSE_TURNS` times
+/// `CLOSE_TURN` of the worker.
+const CLOSING: Duration = Duration::from_millis(20);
 
 // ---------------------------------------------------------------------------
 // Mock executor for integration tests
@@ -64,21 +83,40 @@ impl RequestExecutor for MockExecutor {
     }
 }
 
-/// Spin up the full timer thread + N I/O worker architecture.
-///
-/// Returns: (cmd_tx, metrics_rxs, timer_join, worker_joins)
+/// A collector whose windows are those of the clock of the requests.
+fn collector() -> HdrMetricsCollector {
+    let mut collector = HdrMetricsCollector::new(0, vec![], false);
+    collector.set_clock(netanvil_clock::now);
+    collector
+}
+
+/// The timer thread and its I/O workers.
+struct Threads {
+    cmd_tx: flume::Sender<TimerCommand>,
+    metrics_rxs: Vec<flume::Receiver<MetricsSnapshot>>,
+    timer: JoinHandle,
+    workers: Vec<JoinHandle>,
+}
+
+/// What became of them.
+struct Ended {
+    /// When the timer thread ended, on the simulated clock.
+    timer: Duration,
+    /// When the last worker ended.
+    workers: Duration,
+    /// The requests in each snapshot of each worker.
+    requests: Vec<Vec<u64>>,
+}
+
+/// Spin up the full timer thread + N I/O worker architecture. The schedules
+/// start now.
 fn spawn_full_architecture(
     num_workers: usize,
     rps_per_worker: f64,
     duration: Duration,
     metrics_interval: Duration,
-) -> (
-    flume::Sender<TimerCommand>,
-    Vec<flume::Receiver<MetricsSnapshot>>,
-    std::thread::JoinHandle<()>,
-    Vec<std::thread::JoinHandle<()>>,
-) {
-    let start = Instant::now();
+) -> Threads {
+    let start = netanvil_clock::now();
 
     // Create schedulers
     let mut schedulers: Vec<Box<dyn RequestScheduler>> = Vec::new();
@@ -107,239 +145,177 @@ fn spawn_full_architecture(
     let (cmd_tx, cmd_rx) = flume::unbounded();
 
     // Spawn I/O workers
-    let mut worker_joins = Vec::new();
+    let mut workers = Vec::new();
     let mut metrics_rxs = Vec::new();
 
-    for core_id in 0..num_workers {
-        let fire_rx = fire_rxs.remove(0);
+    for (core_id, fire_rx) in fire_rxs.into_iter().enumerate() {
         let (metrics_tx, metrics_rx) = flume::unbounded();
         metrics_rxs.push(metrics_rx);
 
-        let thread = std::thread::Builder::new()
-            .name(format!("test-io-{core_id}"))
-            .spawn(move || {
-                let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-                rt.block_on(async {
-                    let generator = SimpleGenerator::get(vec!["http://mock.test/".into()]);
-                    let executor = MockExecutor::new();
-                    let collector = HdrMetricsCollector::new(0, vec![], false);
+        let thread = thread::spawn_event_loop(
+            format!("test-io-{core_id}"),
+            || compio::runtime::RuntimeBuilder::new().build(),
+            move || async move {
+                let generator = SimpleGenerator::get(vec!["http://mock.test/".into()]);
+                let executor = MockExecutor::new();
 
-                    io_worker_loop(
-                        common::worker_config(fire_rx, metrics_tx, core_id, metrics_interval),
-                        generator,
-                        Rc::new(NoopTransformer),
-                        Rc::new(executor),
-                        WorkerMetrics::without_warmup(collector),
-                        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-                        Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
-                    )
-                    .await;
-                });
-            })
-            .unwrap();
+                io_worker_loop(
+                    common::worker_config(fire_rx, metrics_tx, core_id, metrics_interval),
+                    generator,
+                    Rc::new(NoopTransformer),
+                    Rc::new(executor),
+                    WorkerMetrics::without_warmup(collector()),
+                    Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+                    Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
+                )
+                .await;
+            },
+            |ended: Outcome<std::io::Result<()>>| ended.unwrap().unwrap(),
+        )
+        .unwrap();
 
-        worker_joins.push(thread);
+        workers.push(thread);
     }
 
     // Spawn timer thread
-    let timer_join = std::thread::Builder::new()
-        .name("test-timer".into())
-        .spawn(move || {
+    let timer = thread::spawn_owned(
+        "test-timer".into(),
+        move || {
             let stats = timer_thread::TimerStats::new(links.len());
-            timer_thread::timer_loop(schedulers, links, cmd_rx, stats);
-        })
-        .unwrap();
+            timer_thread::timer_task(schedulers, links, cmd_rx, stats, None, Breaks::none())
+        },
+        |ended: Outcome<()>| ended.unwrap(),
+    )
+    .unwrap();
 
-    (cmd_tx, metrics_rxs, timer_join, worker_joins)
+    Threads {
+        cmd_tx,
+        metrics_rxs,
+        timer,
+        workers,
+    }
 }
 
-fn collect_total_requests(metrics_rxs: &[flume::Receiver<MetricsSnapshot>]) -> u64 {
-    let mut total = 0u64;
-    for rx in metrics_rxs {
-        while let Ok(snap) = rx.try_recv() {
-            total += snap.counts.requests;
+impl Threads {
+    /// Send what `command` makes when the clock is this far from its start.
+    fn send_at(
+        &self,
+        sim: &Sim,
+        offset: Duration,
+        command: impl FnOnce() -> TimerCommand + 'static,
+    ) {
+        let cmd_tx = self.cmd_tx.clone();
+        sim.at(offset, move || cmd_tx.send(command()).unwrap());
+    }
+
+    /// Wait for the timer thread, and then for the workers to finish
+    /// processing.
+    fn join(self, sim: &Sim) -> Ended {
+        self.timer.join().unwrap();
+        let timer = sim.elapsed();
+        for worker in self.workers {
+            worker.join().unwrap();
+        }
+        let workers = sim.elapsed();
+        let requests = |rx: &flume::Receiver<MetricsSnapshot>| {
+            rx.drain()
+                .map(|snapshot| snapshot.counts.requests)
+                .collect()
+        };
+        Ended {
+            timer,
+            workers,
+            requests: self.metrics_rxs.iter().map(requests).collect(),
         }
     }
-    total
+}
+
+impl Ended {
+    /// The requests of each worker.
+    fn per_worker(&self) -> Vec<u64> {
+        self.requests.iter().map(|own| own.iter().sum()).collect()
+    }
+
+    fn total(&self) -> u64 {
+        self.per_worker().iter().sum()
+    }
 }
 
 #[test]
 fn timer_plus_workers_achieve_target_rate() {
-    // 2 workers at 250 RPS each (500 total) for 2 seconds → ~1000 requests.
-    let (cmd_tx, metrics_rxs, timer_join, worker_joins) =
-        spawn_full_architecture(2, 250.0, Duration::from_secs(2), Duration::from_millis(200));
+    // 2 workers at 250 RPS each (500 total) for 2 seconds.
+    let sim = Sim::start();
+    let threads = spawn_full_architecture(2, 250.0, secs(2), ms(200));
+    let ended = threads.join(&sim);
 
-    // Wait for timer thread (schedulers exhaust after 2 seconds)
-    timer_join.join().unwrap();
-
-    // Wait for workers to finish processing
-    for j in worker_joins {
-        j.join().unwrap();
-    }
-
-    let total = collect_total_requests(&metrics_rxs);
-
-    // Allow 25% tolerance
-    let expected = 1000u64;
-    let lower = (expected as f64 * 0.75) as u64;
-    let upper = (expected as f64 * 1.25) as u64;
-    assert!(
-        total >= lower && total <= upper,
-        "expected ~{expected} total requests across 2 workers, got {total} (bounds: {lower}..{upper})"
-    );
-
-    drop(cmd_tx);
+    assert_eq!(ended.per_worker(), [500, 500]);
+    // The timer thread ends with its schedules, and the workers after it.
+    assert_eq!(ended.timer, secs(2));
+    assert_eq!(ended.workers, secs(2) + CLOSING);
 }
 
 #[test]
 fn timer_plus_workers_rate_change_mid_test() {
     // Start at 100 RPS/worker (200 total), after 1s change to 400 RPS/worker (800 total).
-    // Duration 2s. Expected: ~200 (first 1s) + ~800 (last 1s) = ~1000
-    let (cmd_tx, metrics_rxs, timer_join, worker_joins) =
-        spawn_full_architecture(2, 100.0, Duration::from_secs(2), Duration::from_millis(200));
-
+    // Duration 2s.
+    let sim = Sim::start();
+    let threads = spawn_full_architecture(2, 100.0, secs(2), ms(200));
     // After 1 second, quadruple the rate (total 800 → per worker 400)
-    let cmd_tx_clone = cmd_tx.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(1));
-        let _ = cmd_tx_clone.send(TimerCommand::UpdateRate {
-            rps: 800.0,
-            at: Instant::now(),
-        });
+    threads.send_at(&sim, secs(1), || TimerCommand::UpdateRate {
+        rps: 800.0,
+        at: netanvil_clock::now(),
     });
+    let ended = threads.join(&sim);
 
-    timer_join.join().unwrap();
-    for j in worker_joins {
-        j.join().unwrap();
-    }
-
-    let total = collect_total_requests(&metrics_rxs);
-
-    // ~200 + ~800 = ~1000, allow generous tolerance
-    assert!(
-        total > 500,
-        "expected ~1000 with rate change from 200→800 total, got {total}"
-    );
-    assert!(
-        total < 1500,
-        "too many requests with rate change, got {total}"
-    );
-
-    drop(cmd_tx);
+    // What a worker reports every 200 ms: a request per 10 ms before the
+    // change and one per 2.5 ms from then on, and nothing more at its end.
+    let windows = vec![20, 20, 20, 20, 20, 80, 80, 80, 80, 80, 0];
+    assert_eq!(ended.requests, [windows.clone(), windows]);
+    assert_eq!(ended.total(), 200 + 800);
 }
 
 #[test]
 fn timer_plus_workers_stop_command() {
     // Long duration (60s) but stop after 500ms — verify clean shutdown.
-    let (cmd_tx, metrics_rxs, timer_join, worker_joins) = spawn_full_architecture(
-        2,
-        100.0,
-        Duration::from_secs(60),
-        Duration::from_millis(100),
-    );
-
-    // Stop after 500ms
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        let _ = cmd_tx.send(TimerCommand::Stop { at: Instant::now() });
+    let sim = Sim::start();
+    let threads = spawn_full_architecture(2, 100.0, secs(60), ms(100));
+    threads.send_at(&sim, ms(500), || TimerCommand::Stop {
+        at: netanvil_clock::now(),
     });
+    let ended = threads.join(&sim);
 
-    let before = Instant::now();
-    timer_join.join().unwrap();
-    for j in worker_joins {
-        j.join().unwrap();
-    }
-    let elapsed = before.elapsed();
-
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "should stop promptly after Stop command, took {:?}",
-        elapsed
-    );
-
-    let total = collect_total_requests(&metrics_rxs);
-
-    // Should have some requests (~50 per worker in 500ms at 100 RPS)
-    assert!(
-        total > 30,
-        "expected some requests before stop, got {total}"
-    );
-    assert!(
-        total < 500,
-        "too many requests for 500ms at 200 total RPS: {total}"
-    );
+    // The timer thread stops at once, and the workers when they are done.
+    assert_eq!(ended.timer, ms(500));
+    assert_eq!(ended.workers, ms(500) + CLOSING);
+    // A request per 10 ms for each worker. The one that is due at the instant
+    // of the stop had been handed out, and is in the last snapshot.
+    let windows = vec![10, 10, 10, 10, 10, 1];
+    assert_eq!(ended.requests, [windows.clone(), windows]);
+    assert_eq!(ended.total(), 102);
 }
 
 #[test]
 fn timer_plus_workers_distribute_load_evenly() {
-    // 4 workers at 100 RPS each for 1 second — each should get ~100 requests.
-    let (cmd_tx, metrics_rxs, timer_join, worker_joins) =
-        spawn_full_architecture(4, 100.0, Duration::from_secs(1), Duration::from_millis(200));
+    // 4 workers at 100 RPS each for 1 second — each gets its 100 requests.
+    let sim = Sim::start();
+    let threads = spawn_full_architecture(4, 100.0, secs(1), ms(200));
+    let ended = threads.join(&sim);
 
-    timer_join.join().unwrap();
-    for j in worker_joins {
-        j.join().unwrap();
-    }
-
-    let mut per_worker = Vec::new();
-    for rx in &metrics_rxs {
-        let mut count = 0u64;
-        while let Ok(snap) = rx.try_recv() {
-            count += snap.counts.requests;
-        }
-        per_worker.push(count);
-    }
-
-    let total: u64 = per_worker.iter().sum();
-    assert!(
-        total > 300 && total < 500,
-        "total should be ~400, got {total}"
-    );
-
-    // Each worker should have a reasonable share
-    for (i, &count) in per_worker.iter().enumerate() {
-        let expected = total as f64 / 4.0;
-        let lower = (expected * 0.50) as u64;
-        let upper = (expected * 1.50) as u64;
-        assert!(
-            count >= lower && count <= upper,
-            "worker {i} got {count}, expected ~{expected:.0} (bounds: {lower}..{upper}). All: {per_worker:?}"
-        );
-    }
-
-    drop(cmd_tx);
+    assert_eq!(ended.per_worker(), [100; 4]);
 }
 
 #[test]
 fn timer_plus_workers_metrics_snapshots_flow() {
     // Verify that periodic metrics snapshots arrive from workers throughout the test.
-    let (cmd_tx, metrics_rxs, timer_join, worker_joins) =
-        spawn_full_architecture(2, 200.0, Duration::from_secs(2), Duration::from_millis(200));
+    let sim = Sim::start();
+    let threads = spawn_full_architecture(2, 200.0, secs(2), ms(200));
+    let ended = threads.join(&sim);
 
-    // Collect metrics while the test runs
-    let mut snapshot_counts = vec![0u64; 2];
-
-    // Wait for completion
-    timer_join.join().unwrap();
-    for j in worker_joins {
-        j.join().unwrap();
-    }
-
-    for (i, rx) in metrics_rxs.iter().enumerate() {
-        while let Ok(_snap) = rx.try_recv() {
-            snapshot_counts[i] += 1;
-        }
-    }
-
-    // Each worker should have produced multiple snapshots over 2 seconds
-    for (i, &count) in snapshot_counts.iter().enumerate() {
-        assert!(
-            count >= 3,
-            "worker {i} should have produced at least 3 snapshots over 2s, got {count}"
-        );
-    }
-
-    drop(cmd_tx);
+    // Each worker has produced one every 200 ms, with the 40 requests of that
+    // time, and one more at its end.
+    let mut snapshots = vec![40; 10];
+    snapshots.push(0);
+    assert_eq!(ended.requests, [snapshots.clone(), snapshots]);
 }
 
 #[test]
@@ -347,30 +323,14 @@ fn timer_plus_workers_coordinated_omission_tracking() {
     // Verify that the intended_time in Fire messages is correctly propagated
     // to the RequestContext, giving accurate coordinated omission data.
     //
-    // We check this by verifying that intended_time ≤ actual_time for all
-    // requests (the timer dispatches the intended time, the worker records
-    // the actual dispatch time).
-    let (fire_tx, fire_rx) = flume::bounded::<ScheduledRequest>(128);
-    let (metrics_tx, _metrics_rx) = flume::unbounded();
-
-    let intended_time = Instant::now() - Duration::from_millis(100); // in the past
-
-    // Send from another thread so the worker can process between messages
-    std::thread::spawn(move || {
-        fire_tx
-            .send(ScheduledRequest {
-                intended_time,
-                sent_time: intended_time,
-            })
-            .unwrap();
-        // Give the worker time to process and spawn the task
-        std::thread::sleep(Duration::from_millis(200));
-        drop(fire_tx);
-    });
+    // We check this by verifying that the delay from intended_time to
+    // actual_time is the time that the request was late when the worker got it
+    // (the timer dispatches the intended time, the worker records the actual
+    // dispatch time).
 
     // Use a capturing executor to verify the context
     struct ContextCapture {
-        contexts: std::cell::RefCell<Vec<(Instant, Instant)>>,
+        contexts: RefCell<Vec<(Instant, Instant)>>,
     }
 
     impl RequestExecutor for ContextCapture {
@@ -406,43 +366,43 @@ fn timer_plus_workers_coordinated_omission_tracking() {
         }
     }
 
-    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-    rt.block_on(async {
+    sim::run(async {
+        let (fire_tx, fire_rx) = flume::bounded::<ScheduledRequest>(128);
+        let (metrics_tx, _metrics_rx) = flume::unbounded();
+
+        let start = netanvil_clock::now();
+        let intended_time = start - ms(100); // in the past
+
+        fire_tx
+            .send(ScheduledRequest {
+                intended_time,
+                sent_time: intended_time,
+            })
+            .unwrap();
+        // The worker has time to process the request and to run its task
+        // before it is told that there are no more.
+        sim::after(ms(200), move || drop(fire_tx));
+
         let generator = SimpleGenerator::get(vec!["http://mock.test/".into()]);
         let executor = ContextCapture {
-            contexts: std::cell::RefCell::new(Vec::new()),
+            contexts: RefCell::new(Vec::new()),
         };
         let exec_rc = Rc::new(executor);
-        let collector = HdrMetricsCollector::new(0, vec![], false);
 
         io_worker_loop(
-            common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(10)),
+            common::worker_config(fire_rx, metrics_tx, 0, secs(10)),
             generator,
             Rc::new(NoopTransformer),
             exec_rc.clone(),
-            WorkerMetrics::without_warmup(collector),
+            WorkerMetrics::without_warmup(collector()),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
             Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
         )
         .await;
 
-        let contexts = exec_rc.contexts.borrow();
-        assert_eq!(contexts.len(), 1, "should have executed 1 request");
-
-        let (intended, actual) = contexts[0];
-        assert_eq!(
-            intended, intended_time,
-            "intended_time should be passed through from Fire message"
-        );
-        assert!(
-            actual > intended,
-            "actual_time ({actual:?}) should be after intended_time ({intended:?})"
-        );
-        // The delay should be at least 100ms since we set intended_time 100ms in the past
-        let delay = actual - intended;
-        assert!(
-            delay >= Duration::from_millis(90),
-            "CO delay should be ~100ms, got {delay:?}"
-        );
+        // One request was executed, with the intended_time of the Fire message.
+        // The worker took it at once, which was 100ms after it was due.
+        assert_eq!(*exec_rc.contexts.borrow(), [(intended_time, start)]);
+        assert_eq!(sim::elapsed(), ms(200) + CLOSING);
     });
 }

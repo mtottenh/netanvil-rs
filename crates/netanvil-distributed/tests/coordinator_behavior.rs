@@ -1278,8 +1278,8 @@ async fn the_live_view_has_the_waits_for_connections_of_all_agents() {
     };
     let cluster = Cluster::of(&[near, far]);
     let seen = run(&cluster, coordinator(&cluster, config(9))).await;
-    let window = seen.progress.iter().filter_map(|view| view.window.as_ref());
-    let s = &window.last().unwrap().saturation;
+    let mut windows = seen.progress.iter().rev().filter_map(|v| v.window.as_ref());
+    let s = &windows.next().unwrap().saturation;
     let near = |ms: Option<f64>, expected: f64| {
         let ms = ms.unwrap();
         assert!((ms - expected).abs() < 0.1, "{ms}, not {expected}");

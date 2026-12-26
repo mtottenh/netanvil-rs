@@ -399,7 +399,7 @@ impl Writer<'_> {
         fn each<V>(
             agents: &[LiveAgent],
             value: impl Fn(&LiveAgent) -> Option<V>,
-        ) -> Vec<([(&str, &str); 1], Option<V>)> {
+        ) -> Vec<Labelled<'_, V, 1>> {
             let sample = |agent| ([("node_id", LiveAgent::id(agent))], value(agent));
             agents.iter().map(sample).collect()
         }
@@ -504,8 +504,11 @@ impl LiveAgent {
     }
 }
 
+/// A value with its own labels.
+type Labelled<'l, V, const N: usize> = ([(&'l str, &'l str); N], Option<V>);
+
 fn flat<'l, V: Copy, const N: usize>(
-    samples: &'l [([(&'l str, &'l str); N], Option<V>)],
+    samples: &'l [Labelled<'l, V, N>],
 ) -> impl Iterator<Item = (Labels<'l>, Option<V>)> {
     samples.iter().map(|(labels, value)| (&labels[..], *value))
 }

@@ -208,7 +208,7 @@ fn test_and_leader_have_results_of_the_same_form() {
     for (path, kind) in test {
         // Whether anything was sampled is chance.
         let is_sampled = only(path, &unknown_of_all);
-        let is_same = |other: Option<&&str>| other == Some(&kind) || is_sampled && other.is_some();
+        let is_same = |other: Option<&&str>| other == Some(kind) || is_sampled && other.is_some();
         assert!(is_same(leader.get(path)), "{path} of the leader");
         if !path.starts_with(".verdict") && !only(path, &[".format_version", ""]) {
             assert!(is_same(of_agent.get(path.as_str())), "{path} of an agent");

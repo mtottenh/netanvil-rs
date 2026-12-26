@@ -3,7 +3,7 @@
 //! Maintains a queue of tests, executes them one at a time via
 //! `DistributedCoordinator`, and stores results to the `ResultStore`.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,6 +31,7 @@ use crate::result_store::{
 };
 use crate::signal::HttpSignalPoller;
 use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
+use crate::tests_by_id::TestsById;
 
 /// Shared state for the test queue, accessible from the HTTP server
 /// and the scheduler.
@@ -53,7 +54,10 @@ pub struct TestQueue {
 
 struct QueueInner {
     /// Tests waiting to run.
-    pending: VecDeque<QueueEntry>,
+    pending: TestsById<Turn, QueueEntry>,
+    /// Tests that are about to wait as well, once they are stored. Nobody hears of them
+    /// before, but no other one can have the same ID.
+    arriving: HashMap<TestId, Option<Arriving>>,
     /// Currently running test (at most one).
     running: Option<RunningTest>,
     /// Finished tests that are not in the store, or not in their latest state.
@@ -62,6 +66,28 @@ struct QueueInner {
     next_number: u64,
     /// No more tests are started.
     closing: bool,
+}
+
+/// When a test runs: first those that have waited since before the leader was started, in
+/// their order, and then all others by their number.
+type Turn = (u64, usize);
+
+/// Whose test is being stored, and how large it is.
+struct Arriving {
+    of: Who,
+    bytes: u64,
+}
+
+/// An ID that no other test gets while this is there.
+struct Reserved<'a> {
+    queue: &'a TestQueue,
+    id: TestId,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.queue.lock().arriving.remove(&self.id);
+    }
 }
 
 /// A test that is not finished.
@@ -97,6 +123,8 @@ struct Finished {
     config: Option<TestConfig>,
     result: Option<StoredTestResult>,
     number: u64,
+    /// See [`QueueEntry::bytes`].
+    bytes: Option<u64>,
 }
 
 struct RunningTest {
@@ -204,6 +232,10 @@ impl TestQueue {
     /// always wait. The documentation gives this, and is tested with it.
     pub const MAX_WAITING_BYTES: u64 = 128 * 1024 * 1024;
 
+    /// How many of them there can be. Those that have waited since before the leader was
+    /// started stay in any case.
+    pub const MAX_WAITING_TESTS: usize = 1000;
+
     /// Create a new test queue backed by the given result store. Continues with
     /// the tests that were queued when the leader last ended.
     pub fn new(store: ResultStore) -> Self {
@@ -213,8 +245,9 @@ impl TestQueue {
     /// Same, but `policy` decides which tests are accepted by
     /// [`enqueue`](Self::enqueue).
     pub fn with_policy(mut store: ResultStore, policy: SubmissionPolicy) -> Self {
-        let (mut pending, mut unstored) = (VecDeque::new(), Vec::new());
-        for info in store.list().into_iter().filter(|i| !i.status.is_final()) {
+        let (mut pending, mut unstored) = (TestsById::new(), Vec::new());
+        let open = store.list().into_iter().filter(|i| !i.status.is_final());
+        for (place, info) in open.enumerate() {
             let Some(mut entry) = store.load_entry(&info.id) else {
                 continue;
             };
@@ -222,12 +255,14 @@ impl TestQueue {
                 match checked(entry.config.clone(), &policy) {
                     Ok(config) => {
                         tracing::info!(test_id = %info.id, "the test is still queued");
-                        pending.push_back(QueueEntry {
+                        let id = info.id.clone();
+                        let entry = QueueEntry {
                             config: config.into(),
-                            bytes: Some(store.files().size(&info.id)),
+                            bytes: Some(store.files().size(&id)),
                             info,
                             number: entry.number,
-                        });
+                        };
+                        pending.insert(id, (0, place), entry);
                         continue;
                     }
                     Err(e) => e,
@@ -242,6 +277,7 @@ impl TestQueue {
             entry.info.not_stored = save_final(&mut store, &mut entry).err().map(|e| e.why);
             if entry.info.not_stored.is_some() {
                 unstored.push(Finished {
+                    bytes: Some(store.files().size(&entry.info.id)),
                     info: entry.info,
                     config: Some(entry.config),
                     result: None,
@@ -252,6 +288,7 @@ impl TestQueue {
         let queue = Self {
             inner: Arc::new(Mutex::new(QueueInner {
                 pending,
+                arriving: HashMap::new(),
                 running: None,
                 unstored,
                 next_number: store.next_number(),
@@ -283,7 +320,7 @@ impl TestQueue {
         let config = checked(config, &self.policy).map_err(EnqueueError::Invalid)?;
         let size = JsonSize::of(&config).map_err(std::io::Error::from)?;
         check_size(&size).map_err(EnqueueError::TooLarge)?;
-        let mut entry = self.new_entry(config);
+        let (mut entry, reserved) = self.new_entry(config);
         entry.info.submitted_by = Some(by.who().clone());
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
         let stored = entry.to_store(None);
@@ -291,8 +328,12 @@ impl TestQueue {
         let bytes = json.len() as u64;
         entry.bytes = Some(bytes);
         let files = {
-            let inner = self.lock();
+            let mut inner = self.lock();
             inner.check_room(by.who(), bytes)?;
+            // While it is written, others must not take the same room.
+            let of = by.who().clone();
+            let id = reserved.id.clone();
+            inner.arriving.insert(id, Some(Arriving { of, bytes }));
             inner.store.files().clone()
         };
         // First, so that a test which the client knows of is never forgotten.
@@ -308,33 +349,46 @@ impl TestQueue {
         config
             .validate()
             .map_err(|e| EnqueueError::Invalid(e.to_string()))?;
-        let entry = self.new_entry(config);
-        Ok(self.push(&mut self.lock(), entry))
+        let size = JsonSize::of(&config).map_err(std::io::Error::from)?;
+        check_size(&size).map_err(EnqueueError::TooLarge)?;
+        let (entry, _reserved) = self.new_entry(config);
+        let mut inner = self.lock();
+        Ok(self.push(&mut inner, entry))
     }
 
     /// A test with an ID and a number that no other one has.
-    fn new_entry(&self, config: TestConfig) -> QueueEntry {
+    fn new_entry(&self, config: TestConfig) -> (QueueEntry, Reserved<'_>) {
+        self.new_entry_with(config, TestId::generate)
+    }
+
+    fn new_entry_with(
+        &self,
+        config: TestConfig,
+        generate: impl FnMut() -> TestId,
+    ) -> (QueueEntry, Reserved<'_>) {
         let summary = config.summary();
         let mut inner = self.lock();
-        let id = std::iter::repeat_with(TestId::generate)
-            .find(|id| inner.info(id).is_none())
+        let id = std::iter::repeat_with(generate)
+            .find(|id| !inner.is_taken(id))
             .expect("endless");
+        inner.arriving.insert(id.clone(), None);
         let number = inner.next_number;
         inner.next_number += 1;
-        QueueEntry {
-            info: TestInfo::queued(id, summary),
+        drop(inner);
+        let entry = QueueEntry {
+            info: TestInfo::queued(id.clone(), summary),
             config: config.into(),
             bytes: None,
             number,
-        }
+        };
+        (entry, Reserved { queue: self, id })
     }
 
     fn push(&self, inner: &mut QueueInner, entry: QueueEntry) -> TestId {
         let id = entry.info.id.clone();
         // One that took longer to store can come later than those after it.
-        let later = inner.pending.iter().position(|e| e.number > entry.number);
-        let place = later.unwrap_or(inner.pending.len());
-        inner.pending.insert(place, entry);
+        inner.arriving.remove(&id);
+        inner.pending.insert(id.clone(), (entry.number, 0), entry);
         self.changed.notify_one();
         id
     }
@@ -342,9 +396,7 @@ impl TestQueue {
     /// How long a test that is not finished can keep the agents busy, once it has started.
     pub(crate) fn longest(&self, id: &TestId) -> Option<Duration> {
         let inner = self.lock();
-        let pending = inner.pending.iter().find(|entry| entry.info.id == *id);
-        let entry = pending.or(inner.running(id).map(|test| &test.entry))?;
-        Some(longest(&entry.config))
+        Some(longest(&inner.open(id)?.config))
     }
 
     /// List all tests (finished, running, queued).
@@ -394,10 +446,10 @@ impl TestQueue {
     /// How much [`get_entry`](Self::get_entry) has to read, in bytes.
     pub fn size_of_entry(&self, id: &TestId) -> u64 {
         let inner = self.lock();
-        match inner.store.info(id) {
-            Some(_) => inner.store.files().size(id),
-            None => 0,
-        }
+        let in_memory = inner.unstored(id).and_then(|test| test.bytes).unwrap_or(0);
+        let files = inner.store.info(id).map(|_| inner.store.files().clone());
+        drop(inner);
+        in_memory.max(files.map_or(0, |files| files.size(id)))
     }
 
     /// Get the result of a finished test.
@@ -548,9 +600,7 @@ impl TestQueue {
     /// Cancel a test of this process, from [`enqueue_own`](Self::enqueue_own).
     pub fn cancel_own(&self, id: &TestId) -> CancelResult {
         let mut inner = self.lock();
-        let waiting = inner.pending.iter();
-        let mut open = waiting.chain(inner.running.iter().map(|r| &r.entry));
-        match open.any(|e| e.info.id == *id && e.bytes.is_none()) {
+        match inner.open(id).is_some_and(|entry| entry.bytes.is_none()) {
             // Such a test is not stored.
             true => inner.cancel(id, None).0,
             false => CancelResult::NotFound,
@@ -602,7 +652,7 @@ impl TestQueue {
                 if inner.closing {
                     return;
                 }
-                let next = inner.pending.front();
+                let next = inner.pending.first();
                 next.map(|e| (e.info.id.clone(), e.config.clone(), e.bytes.is_some()))
             };
             match next {
@@ -835,7 +885,22 @@ impl QueueInner {
         const LEAST: u64 = 4 * 1024;
         let is_own = |e: &&QueueEntry| e.info.submitted_by.as_ref().is_some_and(|o| o.is(who));
         let own = self.pending.iter().filter(is_own).filter_map(|e| e.bytes);
-        let waiting: u64 = own.map(|bytes| bytes.max(LEAST)).sum();
+        let arriving = self.arriving.values().flatten();
+        let arriving = arriving
+            .filter(|test| test.of.is(who))
+            .map(|test| test.bytes);
+        let (mut tests, mut waiting) = (0, 0);
+        for bytes in own.chain(arriving) {
+            tests += 1;
+            waiting += bytes.max(LEAST);
+        }
+        if tests >= TestQueue::MAX_WAITING_TESTS {
+            return Err(EnqueueError::TooMuch(format!(
+                "{tests} of your tests are waiting, and no more than {} can: submit this one \
+                 again when others have run",
+                TestQueue::MAX_WAITING_TESTS
+            )));
+        }
         if waiting == 0 || waiting + bytes.max(LEAST) <= TestQueue::MAX_WAITING_BYTES {
             return Ok(());
         }
@@ -852,8 +917,8 @@ impl QueueInner {
 
     /// Take this test from the queue if it is the first one.
     fn take_first(&mut self, id: &TestId) -> Option<QueueEntry> {
-        let is_first = self.pending.front().is_some_and(|e| e.info.id == *id);
-        is_first.then(|| self.pending.pop_front())?
+        let is_first = self.pending.first().is_some_and(|e| e.info.id == *id);
+        is_first.then(|| self.pending.remove(id))?
     }
 
     /// Whether this leader can have brought a test to an agent at that time. `None` if it
@@ -875,6 +940,17 @@ impl QueueInner {
         }
         let is_complete = timestamp(at).as_str() > self.store.complete_since();
         is_complete.then_some(false)
+    }
+
+    /// Whether a new test must not have this ID.
+    fn is_taken(&self, id: &TestId) -> bool {
+        self.arriving.contains_key(id) || self.info(id).is_some()
+    }
+
+    /// A test that waits or runs.
+    fn open(&self, id: &TestId) -> Option<&QueueEntry> {
+        let running = || Some(&self.running(id)?.entry);
+        self.pending.get(id).or_else(running)
     }
 
     fn running(&self, id: &TestId) -> Option<&RunningTest> {
@@ -912,8 +988,7 @@ impl QueueInner {
 
     /// See [`TestQueue::cancel`]. If the test has ended with this, that has to be stored.
     fn cancel(&mut self, id: &TestId, by: Option<&Who>) -> (CancelResult, Option<ToStore>) {
-        let position = self.pending.iter().position(|e| e.info.id == *id);
-        if let Some(mut entry) = position.and_then(|p| self.pending.remove(p)) {
+        if let Some(mut entry) = self.pending.remove(id) {
             entry.info.stopped_by = by.cloned();
             let to_store = self.end(entry, TestStatus::Cancelled, None, None);
             return (CancelResult::Cancelled, to_store);
@@ -955,29 +1030,25 @@ impl QueueInner {
     fn list(&self) -> Vec<TestInfo> {
         // The state in memory is newer than the stored one.
         let running = self.running.iter().map(|r| &r.entry.info);
-        let mut tests: Vec<TestInfo> = running
+        let in_memory = running
             .chain(self.pending.iter().map(|e| &e.info))
-            .chain(self.unstored.iter().map(|t| &t.info))
-            .cloned()
-            .collect();
+            .chain(self.unstored.iter().map(|t| &t.info));
         let mut all = self.store.list();
-        for test in &mut all {
-            if let Some(pos) = tests.iter().position(|t| t.id == test.id) {
-                *test = tests.remove(pos);
+        let places = all.iter().enumerate();
+        let places: HashMap<_, _> = places.map(|(at, test)| (test.id.clone(), at)).collect();
+        for test in in_memory {
+            match places.get(&test.id) {
+                Some(at) => all[*at] = test.clone(),
+                None => all.push(test.clone()),
             }
         }
-        all.append(&mut tests);
         all
     }
 
     fn info(&self, id: &TestId) -> Option<&TestInfo> {
         // As in `list`, the state in memory comes first.
-        let running = self.running.iter().map(|r| &r.entry.info);
-        let mut in_memory = running
-            .chain(self.pending.iter().map(|e| &e.info))
-            .chain(self.unstored.iter().map(|t| &t.info));
-        in_memory
-            .find(|i| i.id == *id)
+        let open = self.open(id).map(|entry| &entry.info);
+        open.or_else(|| Some(&self.unstored(id)?.info))
             .or_else(|| self.store.info(id))
     }
 
@@ -1013,6 +1084,7 @@ impl QueueInner {
                 config: None,
                 result: result.clone(),
                 number: entry.number,
+                bytes: entry.bytes,
             });
         }
         if entry.bytes.is_none() {
@@ -1051,6 +1123,7 @@ impl QueueInner {
                 config: is_small.then(|| entry.config.clone()),
                 result: entry.result.clone(),
                 number: entry.number,
+                bytes,
             });
             self.forget_unstored();
         }
@@ -1331,7 +1404,168 @@ mod tests {
         drop(queue);
         let queue = TestQueue::new(ResultStore::open(dir.path(), 1).unwrap());
         let new = submit(&queue, &olga);
-        assert!(left(&queue).eq([all[0].clone(), new]));
+        assert!(left(&queue).eq([all[0].clone(), new.clone()]));
+        // And what ends there, ends after them.
+        queue.cancel(&new, &olga).unwrap();
+        assert!(left(&queue).eq([new]));
+    }
+
+    /// A large file takes a while, and a slow disk even more. Everybody who asks for the
+    /// state of a test and whoever runs one would wait as well.
+    #[test]
+    fn whoever_writes_a_file_holds_nobody_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let (written, writes) = std::sync::mpsc::channel();
+        let state = Arc::downgrade(&queue.inner);
+        // Nobody else uses the queue meanwhile.
+        let before_write = move || {
+            let is_free = state.upgrade().unwrap().try_lock().is_ok();
+            written.send(is_free).unwrap();
+        };
+        let files = queue.lock().store.files().clone();
+        assert!(files.before_write.set(Box::new(before_write)).is_ok());
+        let olga = operator("olga");
+
+        let cancelled = submit(&queue, &olga);
+        queue.cancel(&cancelled, &olga).unwrap();
+        submit(&queue, &olga);
+        assert_eq!(writes.try_iter().collect::<Vec<_>>(), [true; 3]);
+        // That it runs, and how it ends, as nobody is there.
+        let tls = netanvil_certs::testing::client(Kind::Leader, Kind::Agent);
+        let ended = queue.run_on_own_thread(QueueConfig {
+            workers: vec!["127.0.0.1:1".into()],
+            tls: tls.clone(),
+            external_metrics: None,
+            leader_metrics: LeaderMetricsState::new(tls),
+        });
+        let _ended = ended.unwrap();
+        for _ in 0..2 {
+            assert_eq!(writes.recv_timeout(Duration::from_secs(60)), Ok(true));
+        }
+    }
+
+    /// Until its file says so, it would still seem to wait.
+    #[test]
+    fn a_cancelled_test_is_shown_as_such_before_that_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let olga = operator("olga");
+        let id = submit(&queue, &olga);
+        let (result, to_store) = queue.lock().cancel(&id, Some(olga.who()));
+        assert_eq!(result, CancelResult::Cancelled);
+        let shown = || {
+            let of_list = queue.list().into_iter().map(|test| test.status);
+            let of_list: Vec<_> = of_list.collect();
+            (of_list, queue.get_info(&id).unwrap().status)
+        };
+        let expected = (vec![TestStatus::Cancelled], TestStatus::Cancelled);
+        assert_eq!(shown(), expected);
+        assert!(queue.store(to_store).is_ok());
+        assert_eq!(shown(), expected);
+    }
+
+    /// One of them would own the file of the other.
+    #[test]
+    fn no_two_tests_get_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let get = |wanted: [&str; 2]| {
+            let mut ids = wanted.into_iter().map(|id| TestId(id.into()));
+            queue.new_entry_with(config(), move || ids.next().unwrap())
+        };
+        // It is being stored, and nobody knows it yet.
+        let (first, reserved) = get(["t-1", "t-2"]);
+        assert_eq!(first.info.id.0, "t-1");
+        assert!(queue.get_info(&first.info.id).is_none());
+        let (second, _reserved) = get(["t-1", "t-2"]);
+        assert_eq!(second.info.id.0, "t-2");
+        queue.push(&mut queue.lock(), first);
+        drop(reserved);
+        assert_eq!(get(["t-1", "t-3"]).0.info.id.0, "t-3");
+        // That one was not stored after all.
+        assert_eq!(get(["t-3", "t-4"]).0.info.id.0, "t-3");
+        assert_eq!(queue.lock().arriving.len(), 1);
+    }
+
+    /// Tests that are waiting, as if somebody had submitted them. To really store so many
+    /// takes long.
+    fn waiting(dir: &std::path::Path, of: &Caller, count: usize) -> TestQueue {
+        for number in 1..=count as u64 {
+            let mut test = entry(number, TestStatus::Queued);
+            test.info.submitted_by = Some(of.who().clone());
+            let json = entry_json(&test).unwrap();
+            std::fs::write(dir.join(format!("{}.json", test.info.id)), json).unwrap();
+        }
+        TestQueue::new(ResultStore::open(dir, 10).unwrap())
+    }
+
+    #[test]
+    fn only_so_many_tests_of_one_person_can_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, bob] = ["ann", "bob"].map(operator);
+        let most = TestQueue::MAX_WAITING_TESTS;
+        let queue = waiting(dir.path(), &ann, most + 1);
+        // They were accepted when there was no such limit.
+        let is_waiting = |test: &TestInfo| test.status == TestStatus::Queued;
+        assert_eq!(
+            queue.list().iter().filter(|t| is_waiting(t)).count(),
+            most + 1
+        );
+        queue.enqueue(config(), &bob).unwrap();
+        for number in 1..=2 {
+            let refused = Refused::from(queue.enqueue(config(), &ann).unwrap_err());
+            assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                refused.error.contains("no more than 1000"),
+                "{}",
+                refused.error
+            );
+            queue.cancel(&TestId(format!("t-{number}")), &ann).unwrap();
+        }
+        // One that is being stored counts as well.
+        let files = queue.lock().store.files().clone();
+        let (state, who) = (Arc::downgrade(&queue.inner), ann.who().clone());
+        let has_room = move || {
+            let state = state.upgrade().unwrap();
+            let has_room = state.lock().unwrap().check_room(&who, 1).is_ok();
+            assert!(!has_room);
+        };
+        assert!(files.before_write.set(Box::new(has_room)).is_ok());
+        queue.enqueue(config(), &ann).unwrap();
+        assert!(queue.enqueue(config(), &ann).is_err());
+    }
+
+    /// Nobody gets an answer while somebody looks at all of them.
+    #[test]
+    fn a_long_queue_is_listed_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let (count, config) = (60_000, Arc::new(config()));
+        let mut inner = queue.lock();
+        for number in 1..=count {
+            let test = entry(number, TestStatus::Queued);
+            inner.store.has_written(&test);
+            let (id, config) = (test.info.id.clone(), config.clone());
+            let entry = QueueEntry {
+                info: test.info,
+                config,
+                bytes: Some(1),
+                number,
+            };
+            inner.pending.insert(id, (number, 0), entry);
+        }
+        drop(inner);
+        let begun = std::time::Instant::now();
+        let all = queue.list();
+        let took = begun.elapsed();
+        assert_eq!(all.len(), count as usize);
+        assert!(all
+            .iter()
+            .enumerate()
+            .all(|(i, t)| t.id.0 == format!("t-{}", i + 1)));
+        // About 0.1 s, and 20 s if each of them is looked for among the others.
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     /// Nothing can be stored, for example because the disk is full.
@@ -1397,8 +1631,7 @@ mod tests {
     /// As if the test had this size. Really large ones would make this slow.
     fn resize(queue: &TestQueue, id: &TestId, bytes: u64) {
         let mut inner = queue.lock();
-        let mut waiting = inner.pending.iter_mut();
-        waiting.find(|e| e.info.id == *id).unwrap().bytes = Some(bytes);
+        inner.pending.get_mut(id).unwrap().bytes = Some(bytes);
     }
 
     #[test]
@@ -1483,8 +1716,11 @@ mod tests {
             body: Some(RequestBody(vec![b'x'; bytes])),
             ..config()
         };
-        let refused = Refused::from(queue.enqueue(large, &operator("olga")).unwrap_err());
+        let refused = Refused::from(queue.enqueue(large.clone(), &operator("olga")).unwrap_err());
         assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
+        // Without a daemon, it is the same.
+        let refused = queue.enqueue_own(large).unwrap_err();
+        assert!(matches!(refused, EnqueueError::TooLarge(_)), "{refused}");
         assert!(queue.list().is_empty());
     }
 
@@ -1508,7 +1744,7 @@ mod tests {
     fn tests_run_in_the_order_in_which_they_were_submitted() {
         let dir = tempfile::tempdir().unwrap();
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
-        let entries = [(); 4].map(|()| queue.new_entry(config()));
+        let entries = [(); 4].map(|()| queue.new_entry(config()).0);
         let ids = entries.each_ref().map(|e| e.info.id.clone());
         let [first, second, third, last] = entries;
         for entry in [third, first, last, second] {

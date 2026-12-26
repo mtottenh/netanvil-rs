@@ -307,6 +307,16 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     let (status, answer) = post(&addr, "/tests", &new.to_string());
     assert_eq!(status, 200, "{answer}");
 
+    // However many there are, whoever does not read the answer keeps no memory with them.
+    let mut long = old.clone();
+    long["targets"] = vec!["http://localhost:9999/a"; 20_000].into();
+    let (status, answer) = post(&addr, "/tests", &long.to_string());
+    assert_eq!(status, 400);
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("current format: "), "{error}");
+    assert!(error.contains("in targets, headers by"), "{error}");
+    assert!(error.len() < 10_000, "{}", error.len());
+
     // With a mistake, it is not known what was meant.
     let mut wrong = old;
     wrong["num_core"] = 3.into();
@@ -480,6 +490,48 @@ fn get_result_before_completion_returns_404() {
     let (status, resp) = get(&addr, &format!("/tests/{test_id}/result"));
     assert_eq!(status, 404);
     assert_eq!(resp["ok"], false);
+}
+
+/// A test can have as many criteria as it has room for.
+#[test]
+fn a_client_gets_one_large_result_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = serde_json::json!({
+        "info": {
+            "id": "t-1", "status": "completed", "config_summary": "",
+            "created_at": "2026-01-02T03:04:05Z", "completed_at": "2026-01-02T03:04:06Z",
+        },
+        "config": serde_json::from_str::<serde_json::Value>(&valid_spec_json()).unwrap(),
+        "result": {
+            "total_requests": 1, "total_errors": 0, "duration_secs": 1.0, "request_rate": 1.0,
+            "nodes": [{
+                "node_id": "n", "total_requests": 1, "total_errors": 0,
+                "current_rps": 1.0, "target_rps": 1.0,
+            }],
+        },
+    });
+    // More than the socket has room for.
+    test["result"]["nodes"][0]["error"] = "x".repeat(20_000_000).into();
+    std::fs::write(dir.path().join("t-1.json"), test.to_string()).unwrap();
+    let (addr, _state) = serve_in(dir.path(), None);
+
+    let ask = move || {
+        let client = testing::client(Kind::Operator, Kind::Server);
+        let mut stream = testing::connect(&addr, &*client, Duration::from_secs(60));
+        let request =
+            "GET /tests/t-1/result HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let begins = testing::ask(&mut stream, request);
+        assert!(begins.starts_with("HTTP/1.1 200 "), "{begins:.100}");
+        stream
+    };
+    let begun = std::time::Instant::now();
+    let mut first = ask();
+    let usual = begun.elapsed();
+    let next = std::thread::spawn(ask);
+    std::thread::sleep(Duration::from_millis(200) + 5 * usual);
+    assert!(!next.is_finished());
+    first.read_to_end(&mut Vec::new()).unwrap();
+    next.join().unwrap();
 }
 
 #[test]

@@ -32,7 +32,7 @@ use crate::leader_server::{
     __path_get_metrics_prometheus, get_metrics_prometheus, LeaderMetricsState,
 };
 use crate::result_store::StoredTestResult;
-use crate::test_info::{TestId, TestInfo};
+use crate::test_info::{TestId, TestInfo, TestStatus};
 use crate::test_queue::{CancelResult, NotSent, TestQueue};
 
 /// Shared state for the leader API server.
@@ -70,9 +70,9 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
         .add(metrics, route!(get_metrics_prometheus))
         .add(look, route!(list_tests))
         .add_large(look, route!(get_test))
-        .add(look, route!(get_result))
+        .add_large(look, route!(get_result))
         .add(look, route!(get_metrics))
-        .add(look, route!(get_controller))
+        .add_large(look, route!(get_controller))
         .add(look, route!(list_agents))
         .add_large(submit, route!(create_test))
         .add(signal, route!(put_signal))
@@ -236,11 +236,21 @@ async fn list_tests(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
     Query(params): Query<ListTestsQuery>,
-) -> Json<Tests> {
+) -> Result<Response, Refused> {
+    // There can be thousands.
+    let answer = move || Ok(send_json(tests_json(&state, &caller, &params)?, None));
+    elsewhere(answer).await
+}
+
+fn tests_json(
+    state: &LeaderApiState,
+    caller: &Caller,
+    params: &ListTestsQuery,
+) -> Result<Vec<u8>, Refused> {
     let mut tests = state.queue.list();
 
     if let Some(ref status_filter) = params.status {
-        tests.retain(|t| format!("{}", t.status) == *status_filter);
+        tests.retain(|t| t.status.to_string() == *status_filter);
     }
     if let Some(n) = params.limit {
         tests.truncate(n);
@@ -248,12 +258,11 @@ async fn list_tests(
     for test in &mut tests {
         // A list is for an overview.
         test.changes.clear();
-        if !sees_all(&caller, test) {
+        if !sees_all(caller, test) {
             hide_errors(test, None);
         }
     }
-
-    Json(Tests { tests })
+    to_json(&Tests { tests })
 }
 
 /// A test, with its `config`, and while it runs with its `progress`.
@@ -307,13 +316,11 @@ fn test_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec
         true => Config::All(entry.config.into()),
         false => Config::WithoutContent(entry.config.without_content()),
     });
-    let shown = Shown {
+    to_json(&Shown {
         info,
         progress: progress.as_ref().map(LiveMetrics::from),
         config,
-    };
-    let json = serde_json::to_vec(&shown);
-    json.map_err(|e| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
 }
 
 /// The result of a test that has ended, also if it was cancelled or has failed.
@@ -326,29 +333,52 @@ fn test_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec
 async fn get_result(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    answers: LargeAnswers,
     Path(id): Path<String>,
-) -> Answer<Value> {
+) -> Result<Response, Refused> {
     let id = TestId(id);
-    let (queue, wanted) = (state.queue.clone(), id.clone());
-    let finished = elsewhere(move || queue.get_finished(&wanted)).await;
+    // It has a verdict on every criterion of the test.
+    let size = state.queue.size_of_entry(&id);
+    let place = answers.wait(&caller, size).await?;
+    let answer = move || Ok(send_json(result_json(&state, &caller, &id)?, place));
+    elsewhere(answer).await
+}
+
+fn result_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec<u8>, Refused> {
+    #[derive(Serialize)]
+    struct Shown {
+        id: TestId,
+        status: TestStatus,
+        started_at: Option<String>,
+        completed_at: Option<String>,
+        result: Option<StoredTestResult>,
+        error: Option<String>,
+        not_stored: Option<String>,
+    }
+    let finished = state.queue.get_finished(id);
     let Some((mut info, mut result)) = finished else {
-        return Err(match state.queue.get_info(&id) {
+        return Err(match state.queue.get_info(id) {
             Some(_) => Refused::not_found("test not yet complete"),
             None => no_such_test(),
         });
     };
-    if !sees_all(&caller, &info) {
+    if !sees_all(caller, &info) {
         hide_errors(&mut info, result.as_mut());
     }
-    Ok(Json(json!({
-        "id": info.id,
-        "status": info.status,
-        "started_at": info.started_at,
-        "completed_at": info.completed_at,
-        "result": result,
-        "error": info.error,
-        "not_stored": info.not_stored,
-    })))
+    to_json(&Shown {
+        id: info.id,
+        status: info.status,
+        started_at: info.started_at,
+        completed_at: info.completed_at,
+        result,
+        error: info.error,
+        not_stored: info.not_stored,
+    })
+}
+
+fn to_json(shown: &impl Serialize) -> Result<Vec<u8>, Refused> {
+    let json = serde_json::to_vec(shown);
+    json.map_err(|e| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// The latest numbers of a running test. Those of requests are since the end of the
@@ -505,12 +535,20 @@ async fn delete_hold(
     tag = "tests")]
 async fn get_controller(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
+    answers: LargeAnswers,
     Path(id): Path<String>,
-) -> Answer<ControllerView> {
+) -> Result<Response, Refused> {
     let id = TestId(id);
-    let answer = state.queue.get_controller_info(&id).await;
-    let view = answer.map_err(|e| not_sent(&state, &id, e))?;
-    view.map(Json).map_err(Refused::conflict)
+    // It can have any number of steps.
+    let view = async {
+        let answer = state.queue.get_controller_info(&id).await;
+        let view: ControllerView = answer
+            .map_err(|e| not_sent(&state, &id, e))?
+            .map_err(Refused::conflict)?;
+        Ok(view)
+    };
+    answers.send(&caller, view).await
 }
 
 /// Change the rate controller of a running test. `GET` on the same path has the actions

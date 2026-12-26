@@ -89,7 +89,7 @@ impl PublicKeyData for PublicKey {
 
 /// The SHA-256 of something, such as a public key. People can compare it to find
 /// out whether two machines talk about the same.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {

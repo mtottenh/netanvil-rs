@@ -2,6 +2,7 @@
 
 mod clients;
 mod common;
+mod logins;
 mod running;
 
 use std::fs::File;
@@ -13,11 +14,13 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use clients::https;
 use common::OutputInTime;
+use logins::Logins;
 use netanvil_certs::testing::machine;
+use netanvil_certs::LoginDir;
 use netanvil_dashboard::testing::{Screen, Terminal};
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
@@ -952,6 +955,7 @@ fn sigterm_lets_a_leader_write_its_result() {
 struct Daemon {
     running: Running,
     addr: String,
+    logins: Logins,
     operator: reqwest::blocking::Client,
     _results: tempfile::TempDir,
 }
@@ -959,13 +963,15 @@ struct Daemon {
 impl Daemon {
     fn start(agents: &str) -> Self {
         let results = tempfile::tempdir().unwrap();
+        let logins = Logins::at(results.path());
         let dir = results.path().display();
         let args = format!("--workers {agents} --results-dir {dir} --listen 127.0.0.1:0");
         let running = Running::start(&mut cli(&format!("leader-server {args}")));
         Self {
             addr: running.addr("leader API"),
             running,
-            operator: https(&machine().dir().files(Kind::Operator)),
+            operator: https(&logins.files(Kind::Operator)),
+            logins,
             _results: results,
         }
     }
@@ -995,8 +1001,15 @@ impl Daemon {
         request.send().unwrap().error_for_status().unwrap();
     }
 
+    /// Whoever looks at a test. Certificates of the machine are of no use for that.
+    fn watch_as(&self, user: Kind, more: &str) -> Command {
+        let mut command = cli(&format!("watch --leader {} {more}", self.addr));
+        command.arg("--login").arg(self.logins.dir(user));
+        command
+    }
+
     fn watch(&self, more: &str) -> Command {
-        cli(&format!("watch --leader {} {more}", self.addr))
+        self.watch_as(Kind::Operator, more)
     }
 }
 
@@ -1046,7 +1059,8 @@ fn a_test_can_be_watched_from_elsewhere() {
     // No snapshot shows the rate just before this pause.
     leader.hold(&id, 40.0);
     leader.hold(&id, 0.0);
-    let mut terminal = Terminal::run(leader.watch("--test ").arg(&id), SIZE, None, None);
+    let watch = &mut leader.watch(&format!("--test {id}"));
+    let mut terminal = Terminal::run(watch, SIZE, None, None);
     terminal.wait_for_text("PAUSED");
     answer(&mut terminal, "p", "40/s again, as before the pause");
     terminal.wait_for_text("HELD at 40/s");
@@ -1067,13 +1081,8 @@ fn whoever_may_only_look_changes_nothing() {
     let (agents, places) = agents(&["lg-one"]);
     let leader = Daemon::start(&places);
     let id = leader.submit(&server, "10m");
-    let certs = tempfile::tempdir().unwrap();
-    for file in ["ca.crt", "viewer.crt", "viewer.key"] {
-        let from = machine().dir().path().join(file);
-        std::fs::copy(from, certs.path().join(file)).unwrap();
-    }
-    let mut command = leader.watch("--certs");
-    let mut terminal = Terminal::run(command.arg(certs.path()), SIZE, None, None);
+    let watch = &mut leader.watch_as(Kind::Viewer, "");
+    let mut terminal = Terminal::run(watch, SIZE, None, None);
     terminal.wait_for_text("of 100 requests/s");
     terminal.wait_for("its keys", |screen| {
         let text = screen.text();
@@ -1092,8 +1101,9 @@ fn whoever_may_only_look_changes_nothing() {
     let hold = format!("https://{}/tests/{id}/hold", leader.addr);
     let hold = leader.operator.put(hold).json(&json!({ "rps": 50.0 }));
     assert!(hold.send().unwrap().status().is_success());
-    let info = format!("https://{places}/info");
-    assert_eq!(leader.operator.get(info).send().unwrap().status(), 403);
+    let of_cluster = https(&machine().dir().files(Kind::Operator));
+    let info = of_cluster.get(format!("https://{places}/info"));
+    assert_eq!(info.send().unwrap().status(), 403);
     leader.running.says("/hold");
     agents[0].says("audit: ");
     terminal.wait_for_text("HELD at 50/s");
@@ -1157,7 +1167,8 @@ fn whoever_watches_waits_for_the_next_test_and_stays_until_they_leave() {
     terminal.wait_for_text(&format!("how the last one was: --test {id}"));
     terminal.signal(libc::SIGINT);
     assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
-    let mut terminal = Terminal::run(leader.watch("--test ").arg(&id), SIZE, None, None);
+    let watch = &mut leader.watch(&format!("--test {id}"));
+    let mut terminal = Terminal::run(watch, SIZE, None, None);
     terminal.wait_for_text("the test is completed");
     terminal.signal(libc::SIGTERM);
     assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
@@ -1255,31 +1266,72 @@ fn a_leader_that_is_gone_does_not_end_the_view() {
     assert_in_order(&terminal.screen.normal(), &["stop: No effect", &last_words]);
 }
 
-/// Neither the view nor the leader has to be started again.
+/// The view goes on with the next login. Nobody has to start it again, nor the leader.
 #[test]
-fn certificates_can_change_while_somebody_watches() {
+fn a_login_can_end_while_somebody_watches() {
     let _alone = alone();
     let server = recording::http();
     let (_agents, places) = agents(&["lg-one"]);
     let leader = Daemon::start(&places);
     leader.submit(&server, "10m");
-    let own = tempfile::tempdir().unwrap();
-    let get_one = || {
-        for file in ["ca.crt", "viewer.crt", "viewer.key"] {
-            let from = machine().dir().path().join(file);
-            std::fs::copy(from, own.path().join(file)).unwrap();
-        }
-    };
-    get_one();
-    let mut command = leader.watch("--certs");
-    let mut terminal = Terminal::run(command.arg(own.path()), SIZE, None, None);
+    let ends_in = |seconds| Some((SystemTime::now() + Duration::from_secs(seconds)).into());
+    leader.logins.change(Kind::Viewer, |viewer| {
+        viewer.until = ends_in(8);
+        Ok(())
+    });
+    leader.logins.log_in_again(Kind::Viewer);
+    let watch = &mut leader.watch_as(Kind::Viewer, "");
+    // Wide enough for all of it.
+    let mut terminal = Terminal::run(watch, (300, 30), None, None);
     terminal.wait_for_text("of 100 requests/s");
-    machine().revoke(Kind::Viewer);
-    terminal.wait_for_text("No answer from the leader: your certificate has been revoked");
-    machine().renew(Kind::Viewer, None);
-    get_one();
+    let dir = leader.logins.dir(Kind::Viewer);
+    let again = format!("netanvil-cli login --out {}", dir.display());
+    let ended = format!("your login has ended, so log in again: {again}. It was good until 20");
+    terminal.wait_for_text(&format!("No answer from the leader: {ended}"));
+    // The log has it as well, for whoever has less room.
+    terminal.send("l");
+    terminal.wait_for_text(&format!("To log in again: {again}"));
+    let (code, said) = refusal(&mut leader.watch_as(Kind::Viewer, ""));
+    assert_eq!(code, Some(2), "{said}");
+    let expected = format!("your login at {} ended at 20", leader.addr);
+    assert!(said.contains(&expected), "{said}");
+    assert!(
+        said.contains(&format!("so log in again: {again}")),
+        "{said}"
+    );
+
     // The rest of the screen is the same without an answer.
-    terminal.wait_for("an answer", |screen| !screen.text().contains("No answer"));
+    let goes_on = |terminal: &mut Terminal| {
+        terminal.wait_for("an answer", |screen| !screen.text().contains("No answer"));
+    };
+    leader.logins.change(Kind::Viewer, |viewer| {
+        viewer.until = None;
+        Ok(())
+    });
+    leader.logins.log_in_again(Kind::Viewer);
+    goes_on(&mut terminal);
+
+    leader
+        .logins
+        .change(Kind::Viewer, |viewer| viewer.end_logins());
+    let ended = "a change in the list of users has ended this login of viewer. To log in again: ";
+    terminal.wait_for_text(&format!("No answer from the leader: {ended}"));
+    leader.logins.log_in_again(Kind::Viewer);
+    goes_on(&mut terminal);
+
+    // Somebody else may do more now.
+    terminal.send("1");
+    assert!(!terminal.screen.text().contains("p pause"));
+    leader.logins.change(Kind::Viewer, |viewer| {
+        viewer.role = Kind::Operator;
+        Ok(())
+    });
+    terminal.wait_for_text("No answer from the leader: viewer viewer is now operator viewer");
+    leader.logins.log_in_again(Kind::Viewer);
+    terminal.wait_for_text("p pause");
+    leader.logins.remove(Kind::Viewer);
+    let gone = "No answer from the leader: viewer was removed from the list of users";
+    terminal.wait_for_text(gone);
     terminal.send("q");
     assert!(terminal.end().success());
 }
@@ -1299,7 +1351,8 @@ fn whoever_cannot_watch_is_told_why() {
     let id = leader.submit(&server, "10m");
     wait_until("the end", || leader.get(&id, "")["status"] == "failed");
     // There were no agents, but it says so.
-    let mut terminal = Terminal::run(leader.watch("--test ").arg(&id), SIZE, None, None);
+    let watch = &mut leader.watch(&format!("--test {id}"));
+    let mut terminal = Terminal::run(watch, SIZE, None, None);
     terminal.wait_for_text("the test failed: ");
     terminal.send("q");
     assert!(terminal.end().success());
@@ -1310,7 +1363,8 @@ fn whoever_cannot_watch_is_told_why() {
     let expected = format!("the leader at {} knows no test nonsense", leader.addr);
     assert!(said.contains(&expected), "{said}");
     assert_eq!(code, Some(1));
-    let (code, said) = refusal(&mut cli("watch --leader 127.0.0.1:1"));
+    let nobody_there = &mut cli("watch --leader 127.0.0.1:1 --login");
+    let (code, said) = refusal(nobody_there.arg(leader.logins.dir(Kind::Viewer)));
     let expected = "no answer from the leader at 127.0.0.1:1";
     assert_in_order(&said, &[expected, "Connection refused"]);
     assert_eq!(code, Some(1));
@@ -1318,11 +1372,22 @@ fn whoever_cannot_watch_is_told_why() {
     assert!(said.contains("cannot show a test here: "), "{said}");
     assert_eq!(code, Some(1));
 
-    // Only the certificate says who somebody is.
-    let nobody = tempfile::tempdir().unwrap();
-    let mut command = leader.watch("--certs");
-    let (code, said) = refusal(command.arg(nobody.path()));
-    let expected = ["whoever watches a test needs certificates", "--as viewer"];
-    assert_in_order(&said, &expected);
-    assert_eq!(code, Some(2));
+    // Only a login says who somebody is.
+    let home = tempfile::tempdir().unwrap();
+    let watch = |more: &str| {
+        let line = format!("watch --leader {} {more}", leader.addr);
+        let (code, said) = refusal(cli(&line).env("HOME", home.path()));
+        assert_eq!(code, Some(2), "{said}");
+        said
+    };
+    let not_logged_in = format!("you have not logged in at {}", leader.addr);
+    let how = "On its machine, 'netanvil-cli users add' shows the whole command";
+    assert_in_order(&watch(""), &[&not_logged_in, " yet. ", how, "--login"]);
+    let other = home.path().join(LoginDir::PLACE).join("leader1_8080");
+    std::fs::create_dir_all(&other).unwrap();
+    let only_there = format!(", only at {}. ", other.display());
+    assert_in_order(&watch(""), &[&not_logged_in, &only_there, how]);
+    let said = watch(&format!("--login {}", other.display()));
+    let no_login = format!("there is no login in {}", other.display());
+    assert_in_order(&said, &[&no_login, "netanvil-cli login --out"]);
 }

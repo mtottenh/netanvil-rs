@@ -18,6 +18,7 @@ netanvil-api = { workspace = true }
 netanvil-dashboard = { workspace = true }
 netanvil-serve = { workspace = true }
 netanvil-certs = { workspace = true }
+netanvil-login = { workspace = true }
 netanvil-distributed = { workspace = true }
 netanvil-runner = { workspace = true }
 netanvil-agent = { workspace = true }
@@ -30,6 +31,7 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 libc = { workspace = true }
+hostname = "0.4"
 signal-hook-registry = "1.4"
 rustls = { version = "0.23", features = ["ring"] }
 tempfile = "3"
@@ -79,7 +81,9 @@ assets = [
     ["../../man/generated/netanvil-cli-certs.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-leader.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-leader-server.1", "usr/share/man/man1/", "644"],
+    ["../../man/generated/netanvil-cli-login.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-test.1", "usr/share/man/man1/", "644"],
+    ["../../man/generated/netanvil-cli-users.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-watch.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-protocols.7", "usr/share/man/man7/", "644"],
     ["../../man/generated/netanvil-rate-control.7", "usr/share/man/man7/", "644"],

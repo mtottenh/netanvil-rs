@@ -128,10 +128,18 @@ pub(crate) struct Sides {
     /// Whoever sends the requests, and with which certificate.
     pub this: &'static str,
     pub certificate: &'static str,
-    pub kind: Kind,
+    pub origin: Origin,
     /// Whoever answers them.
     pub other: &'static str,
     pub other_kind: Kind,
+}
+
+/// Where whoever sends the requests has got the certificate.
+pub(crate) enum Origin {
+    /// From a CA that both sides know. It is of this kind.
+    Cluster(Kind),
+    /// From the other side, by logging in there. This command gets the next one.
+    Login(String),
 }
 
 /// Connections to services with a certificate, from somebody with another one.
@@ -237,6 +245,11 @@ impl Https {
         Ok(Ok(body))
     }
 
+    /// What to say to whoever is refused because their login has ended.
+    pub fn end_of_login(&self) -> Option<String> {
+        end_of_login(&self.sides, self.tls.until(), self.tls.now())
+    }
+
     fn no_answer(&self, error: reqwest::Error) -> NoAnswer {
         let other = self.sides.other;
         let about_tls = causes::<rustls::Error>(&error).next();
@@ -277,7 +290,7 @@ pub struct HttpNodeClient {
 const LEADER_AND_AGENT: Sides = Sides {
     this: "this leader",
     certificate: "the certificate of this leader",
-    kind: Kind::Leader,
+    origin: Origin::Cluster(Kind::Leader),
     other: "an agent",
     other_kind: Kind::Agent,
 };
@@ -353,7 +366,10 @@ impl HttpNodeClient {
             // For example without permission.
             Err(_) => Err(NodeError::NoAnswer(
                 match serde_json::from_slice::<OtherError>(&body) {
-                    Ok(OtherError { error }) => format!("HTTP status {status}: {error}"),
+                    // It speaks of "your certificate", and people who read that have one, too.
+                    Ok(OtherError { error }) => {
+                        format!("it says to this leader: {error} (HTTP status {status})")
+                    }
                     Err(_) => format!("HTTP status {status}"),
                 },
             )),
@@ -468,6 +484,12 @@ fn causes<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> impl Iter
     all.filter_map(|error| error.downcast_ref())
 }
 
+const SAME_CA: &str = "Both need the same ca.crt, and certificates that its CA has signed. On \
+                       each of the two machines, 'netanvil-cli certs list' shows which CA that \
+                       is, and names what it has not signed";
+
+const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
+
 /// What it means between these two, and what helps. `until` is when the certificate
 /// of this side ends. `None` if the error has to speak for itself.
 fn meaning(
@@ -477,28 +499,31 @@ fn meaning(
     now: SystemTime,
 ) -> Option<String> {
     use rustls::Error::{AlertReceived, InvalidCertificate, InvalidMessage, Other};
-    const SAME_CA: &str = "Both need the same ca.crt, and certificates that its CA has signed. \
-                           On each of the two machines, 'netanvil-cli certs list' shows which CA \
-                           that is, and names what it has not signed";
-    const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
     let utc = |time: UnixTime| timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     let Sides {
         this,
-        certificate,
-        kind,
+        origin,
         other,
         other_kind,
+        ..
     } = sides;
     Some(match error {
+        AlertReceived(alert) => return refusal(*alert, sides, until, now),
         InvalidMessage(rustls::InvalidMessage::InvalidContentType) => {
             format!("it does not use TLS, so it is something else, or {other} of an older release")
         }
         // The names of two CAs can be the same.
         InvalidCertificate(CertificateError::UnknownIssuer | CertificateError::BadSignature) => {
-            format!("{this} does not trust the CA of its certificate. {SAME_CA}")
-        }
-        AlertReceived(AlertDescription::UnknownCA | AlertDescription::DecryptError) => {
-            format!("it does not trust the CA of {certificate}. {SAME_CA}")
+            match origin {
+                Origin::Cluster(_) => {
+                    format!("{this} does not trust the CA of its certificate. {SAME_CA}")
+                }
+                Origin::Login(again) => format!(
+                    "its certificate is from another CA than at your login. Ask its administrator \
+                     whether that is right, and for the fingerprint of the new one: {again} \
+                     --ca-fingerprint FINGERPRINT"
+                ),
+            }
         }
         InvalidCertificate(CertificateError::ExpiredContext { time, not_after }) => format!(
             "its certificate was valid until {}, and here it is {}. If this clock is right, \
@@ -515,31 +540,72 @@ fn meaning(
             utc(*not_before),
             utc(*time)
         ),
+        // From `netanvil-certs`, about the address and the kind.
+        Other(why) => why.to_string(),
+        _ => return None,
+    })
+}
+
+/// The same if the other side has refused the certificate of this one.
+fn refusal(
+    alert: AlertDescription,
+    sides: &Sides,
+    until: SystemTime,
+    now: SystemTime,
+) -> Option<String> {
+    use AlertDescription::{
+        CertificateExpired, CertificateRevoked, CertificateUnknown, DecryptError, UnknownCA,
+    };
+    if alert == CertificateExpired {
+        if let Some(said) = end_of_login(sides, until, now) {
+            return Some(said);
+        }
+    }
+    let certificate = sides.certificate;
+    Some(match (alert, &sides.origin) {
         // Whatever is wrong with the dates.
-        AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
+        (CertificateExpired, Origin::Cluster(kind)) if now >= until => format!(
             "{certificate} was valid until {}: {RENEW} {kind}",
             timestamp(until)
         ),
-        // Services only say so in these two cases, as nothing here starts with a certificate
-        // that brings too many others along.
-        AlertReceived(AlertDescription::CertificateUnknown) => format!(
-            "it knows the CA of {certificate}, but does not accept the certificate: this CA has \
-             ended by the ca.crt there, or the crl.pem there does not say whether the \
-             certificate has been revoked. Put the newest ones on that machine"
-        ),
-        AlertReceived(AlertDescription::CertificateRevoked) => {
-            format!("{certificate} has been revoked: {RENEW} {kind}")
-        }
-        AlertReceived(AlertDescription::CertificateExpired) => format!(
+        (CertificateExpired, _) => format!(
             "by its clock, {certificate} is not valid now. Here it is {}, and \
              the certificate is valid until {}: check the clock of that machine",
             timestamp(now),
             timestamp(until)
         ),
-        // From `netanvil-certs`, about the address and the kind.
-        Other(why) => why.to_string(),
+        // It has made this certificate, so whatever has become of that is its own business.
+        (
+            UnknownCA | DecryptError | CertificateUnknown | CertificateRevoked,
+            Origin::Login(again),
+        ) => format!("it does not accept your login any more, so log in again: {again}"),
+        (UnknownCA | DecryptError, Origin::Cluster(_)) => {
+            format!("it does not trust the CA of {certificate}. {SAME_CA}")
+        }
+        // Services only say so in these two cases, as nothing here starts with a certificate
+        // that brings too many others along.
+        (CertificateUnknown, Origin::Cluster(_)) => format!(
+            "it knows the CA of {certificate}, but does not accept the certificate: this CA has \
+             ended by the ca.crt there, or the crl.pem there does not say whether the \
+             certificate has been revoked. Put the newest ones on that machine"
+        ),
+        (CertificateRevoked, Origin::Cluster(kind)) => {
+            format!("{certificate} has been revoked: {RENEW} {kind}")
+        }
         _ => return None,
     })
+}
+
+/// What to say to somebody whose login has ended, if it has.
+fn end_of_login(sides: &Sides, until: SystemTime, now: SystemTime) -> Option<String> {
+    match &sides.origin {
+        // A view may have no room for all of it.
+        Origin::Login(again) if now >= until => Some(format!(
+            "your login has ended, so log in again: {again}. It was good until {}",
+            timestamp(until)
+        )),
+        _ => None,
+    }
 }
 
 impl NodeClient for HttpNodeClient {
@@ -923,5 +989,71 @@ mod tests {
         let other = AlertReceived(AlertDescription::InternalError);
         let said = meaning(&other, &LEADER_AND_AGENT, time(NOW + HOUR), time(NOW));
         assert_eq!(said, None);
+    }
+
+    /// Nothing else helps after a login, whatever has become of its certificate.
+    #[test]
+    fn whoever_has_logged_in_does_so_again() {
+        use rustls::Error::{AlertReceived, InvalidCertificate};
+        let time = |s| UNIX_EPOCH + Duration::from_secs(s);
+        // 2026-01-01.
+        const NOW: u64 = 1_767_225_600;
+        let sides = Sides {
+            origin: Origin::Login("LOG IN".into()),
+            certificate: "your certificate",
+            other_kind: Kind::Server,
+            ..LEADER_AND_AGENT
+        };
+        for (error, until, expected) in [
+            (
+                AlertReceived(AlertDescription::CertificateExpired),
+                NOW,
+                "your login has ended, so log in again: LOG IN. It was good until 2026-01-01T",
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateExpired),
+                NOW + 1,
+                "by its clock, your certificate is not valid now",
+            ),
+            (
+                AlertReceived(AlertDescription::UnknownCA),
+                NOW + 1,
+                "it does not accept your login any more, so log in again: LOG IN",
+            ),
+            (
+                AlertReceived(AlertDescription::DecryptError),
+                NOW + 1,
+                "it does not accept your login any more, so log in again: LOG IN",
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateUnknown),
+                NOW + 1,
+                "it does not accept your login any more, so log in again: LOG IN",
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateRevoked),
+                NOW + 1,
+                "it does not accept your login any more, so log in again: LOG IN",
+            ),
+            (
+                InvalidCertificate(CertificateError::UnknownIssuer),
+                NOW + 1,
+                "the new one: LOG IN --ca-fingerprint FINGERPRINT",
+            ),
+            (
+                InvalidCertificate(CertificateError::BadSignature),
+                NOW + 1,
+                "the new one: LOG IN --ca-fingerprint FINGERPRINT",
+            ),
+            (
+                InvalidCertificate(CertificateError::Revoked),
+                NOW + 1,
+                "its certificate has been revoked. If it is to go on, for the next one, on its \
+                 machine: netanvil-cli certs renew server",
+            ),
+        ] {
+            let said = meaning(&error, &sides, time(until), time(NOW)).unwrap();
+            assert!(said.contains(expected), "{error}: {said}");
+        }
     }
 }

@@ -21,7 +21,7 @@ use netanvil_proto::{
 };
 use netanvil_serve::{
     elsewhere, json as send_json, route, timestamp, About, ApiResponse, Caller, Explain, JsonBody,
-    LargeAnswers, Path, Permission, Query, Refused, Route, Routes, Service,
+    LargeAnswers, Look, Path, Permission, Query, Refused, Route, Routes, Service,
 };
 use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::{ControllerView, TestConfig, HIDDEN};
@@ -158,7 +158,8 @@ struct CancelQuery {
 struct Submitted {
     ok: bool,
     test: Option<TestInfo>,
-    /// For each certificate that would end before the test if it began now.
+    /// Why it would fail if it began now: agents that this leader could not use when it looked
+    /// last, and certificates that would end before the test.
     warnings: Vec<String>,
 }
 
@@ -247,6 +248,7 @@ struct Use {
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    look: Look,
     request: Request,
 ) -> Result<(Extension<About>, Json<Submitted>), Refused> {
     let explain = Explain {
@@ -254,9 +256,9 @@ async fn create_test(
         if_large: IF_LARGE,
     };
     let queue = state.queue.clone();
-    let enqueue = move |config: TestConfig| Ok(queue.enqueue(config, &caller)?);
-    let id = JsonBody::read(request, Some(explain), enqueue).await;
-    let id = id.map_err(|mut refused| {
+    let store = move |config: TestConfig| Ok(queue.store_new(config, &caller)?);
+    let stored = JsonBody::read(request, Some(explain), store).await;
+    let stored = stored.map_err(|mut refused| {
         // It is an option of the command line.
         if refused.error.contains("unknown field `dashboard`") {
             refused.error = "a test cannot have a `dashboard` of its own here, where nobody \
@@ -266,12 +268,18 @@ async fn create_test(
         }
         refused
     })?;
+    // Whoever has removed the client from the list of users since then has also looked for
+    // stored tests of theirs, and may have missed this one.
+    let looked = look.again().await;
+    // Both can take a while: to accept it, and to forget a large one.
+    let accept = move || looked.and_then(|()| Ok(stored.enqueue()?));
+    let id = elsewhere(accept).await?;
     let test = state.queue.get_info(&id);
     // It may wait for hours, and nobody might look at it when it fails.
     let time = state.queue.longest(&id);
-    let too_short = time.map(|time| state.leader_metrics.too_short(time));
+    let obstacles = time.map(|time| state.leader_metrics.obstacles(time));
     let warning = |why| format!("if this test started now, it would fail: {why}");
-    let warnings = too_short.into_iter().flatten().map(warning).collect();
+    let warnings = obstacles.into_iter().flatten().map(warning).collect();
     let body = Json(Submitted {
         ok: true,
         test,
@@ -714,7 +722,7 @@ fn describe_agent(agent: &AgentStatus) -> Agent {
         error: agent.error.clone(),
         last_uses: last_uses.collect(),
         revocation_lists: agent.revocation_lists.clone(),
-        warnings: agent.warnings().cloned().collect(),
+        warnings: agent.warnings().map(String::from).collect(),
     }
 }
 
@@ -808,5 +816,22 @@ mod tests {
         });
         let shown = serde_json::to_value(describe_agent(&AgentStatus::unknown("b:1")));
         assert_eq!(shown.unwrap(), unknown);
+
+        // One that some other program has made for this address.
+        let mut plain = agent;
+        plain.certificate.as_mut().unwrap().name = None;
+        let shown = serde_json::to_value(describe_agent(&plain)).unwrap();
+        assert_eq!(shown["certificate"], json!(null));
+        assert_eq!(shown["certificate_until"], expected["certificate_until"]);
+        let warnings = shown["warnings"].as_array().unwrap();
+        assert_eq!(
+            &warnings[1..],
+            ["used by somebody else", "has another list"]
+        );
+        let about_certificate = warnings[0].as_str().unwrap();
+        assert!(
+            about_certificate.contains("netanvil-cli certs"),
+            "{about_certificate}"
+        );
     }
 }

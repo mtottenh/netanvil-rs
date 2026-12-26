@@ -25,6 +25,7 @@ mod test_args;
 
 use logging::{Keep, Program};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
+use netanvil_login::Leader;
 use netanvil_proto::log::Log;
 use netanvil_types::parse::format_duration;
 use netanvil_types::text::printable;
@@ -187,9 +188,8 @@ enum Commands {
         #[arg(long, required = true, value_delimiter = ',', value_parser = agent_address)]
         workers: Vec<String>,
 
-        /// Directory for storing test results
-        #[arg(long, default_value = "/opt/netanvil-rs/results")]
-        results_dir: String,
+        #[command(flatten)]
+        daemon: access::DaemonFiles,
 
         /// How many tests to keep after their end. Beyond that, whoever has the most
         /// loses the oldest one
@@ -235,20 +235,33 @@ enum Commands {
 
     /// Show a test of a leader-server on the whole terminal, from any machine
     Watch {
-        /// Address of the HTTP API of the leader-server (host:port)
-        #[arg(long, value_name = "HOST:PORT", value_parser = leader_address)]
-        leader: String,
+        #[arg(long, value_name = "HOST:PORT", value_parser = commands::login::parse_leader,
+            help = commands::login::help_on_leader())]
+        leader: Leader,
 
         /// ID of the test [default: the one that runs, or else the next one]
         #[arg(long, value_name = "ID", value_parser = NonEmptyStringValueParser::new())]
         test: Option<String>,
 
-        #[arg(long, value_name = "DIR", help = access::help_on_places())]
-        certs: Option<PathBuf>,
+        #[arg(long, value_name = "DIR", help = commands::login::help_on_login())]
+        login: Option<PathBuf>,
     },
 
     /// Make the certificates that every service and its clients need
     Certs(commands::certs::Args),
+
+    /// Say who can log in at the leader daemon of this machine, and as what
+    Users(commands::users::Args),
+
+    /// Get a certificate for the API of a leader daemon
+    ///
+    /// The leader has to know the public part of an SSH key of yours, see 'netanvil-cli
+    /// users add'. ssh-keygen proves that you have the key, and may ask for its passphrase.
+    /// The same command gets the next certificate, and needs nothing else then.
+    Login(commands::login::LoginArgs),
+
+    /// Delete the certificate of a login and its key
+    Logout(commands::login::LogoutArgs),
 }
 
 // A limit outside of what a test may ask for would refuse every plugin, or never
@@ -310,14 +323,6 @@ fn agent_address(text: &str) -> Result<String, String> {
     match is_address(text) {
         true => Ok(text.into()),
         false => Err(format!("each agent {EXPECTED}")),
-    }
-}
-
-/// `--leader`, which is not a URL.
-fn leader_address(text: &str) -> Result<String, String> {
-    match is_address(text) {
-        true => Ok(text.into()),
-        false => Err("it has to be HOST:PORT, as in leader:8080 or [2001:db8::1]:8080".into()),
     }
 }
 
@@ -526,7 +531,8 @@ impl Commands {
             Self::LeaderServer { .. } => (5 * dashboard::LINES, Program::LeaderServer),
             // For their leader, whenever somebody asks it.
             Self::Agent { .. } => (dashboard::LINES, Program::Agent),
-            Self::Test { .. } | Self::Leader { .. } | Self::Certs(_) => return None,
+            Self::Test { .. } | Self::Leader { .. } => return None,
+            Self::Certs(_) | Self::Users(_) | Self::Login(_) | Self::Logout(_) => return None,
         };
         Some(Keep { lines, by })
     }
@@ -613,7 +619,7 @@ fn run(
         Commands::LeaderServer {
             listen,
             workers,
-            results_dir,
+            daemon,
             max_results,
             audit_log,
             metrics_port,
@@ -632,7 +638,7 @@ fn run(
             commands::leader_server::run(
                 listen,
                 workers,
-                results_dir,
+                daemon,
                 max_results,
                 audit_log,
                 metrics_port,
@@ -650,13 +656,16 @@ fn run(
         Commands::Watch {
             leader,
             test,
-            certs,
+            login,
         } => {
             let log = log.expect("it is kept for this command");
-            commands::watch::run(&leader, test, certs, log)
+            commands::watch::run(&leader, test, login, log)
         }
 
         Commands::Certs(args) => commands::certs::run(args),
+        Commands::Users(args) => commands::users::run(args),
+        Commands::Login(args) => commands::login::log_in(args),
+        Commands::Logout(args) => commands::login::log_out(args),
     }
 }
 
@@ -816,12 +825,17 @@ mod tests {
     }
 
     #[test]
-    fn the_address_of_a_leader_is_a_host_and_a_port() {
-        for address in ["https://leader:8080", "leader", "me:c2VjcmV0@leader:8080"] {
+    fn the_address_of_a_leader_is_a_host_and_maybe_a_port() {
+        for address in ["leader", "leader.example:9000", "[::1]:8080"] {
+            for command in ["watch --leader", "login"] {
+                assert!(parse(&format!("{command} {address}")).is_ok(), "{address}");
+            }
+        }
+        for address in ["https://leader:8080", "me:c2VjcmV0@leader:8080"] {
             let mut error = parse(&format!("watch --leader {address}")).unwrap_err();
             hide_secret(&mut error, &[]);
             let said = error.to_string();
-            assert!(said.contains("as in leader:8080"), "{said}");
+            assert!(said.contains("as in leader.example:8080"), "{said}");
             assert!(!said.contains("c2VjcmV0"), "{said}");
         }
     }

@@ -28,7 +28,7 @@ use netanvil_proto::live::{AgentWindow, LiveAgent, NodePart, Window};
 use netanvil_proto::result::{AgentSection, Figures, SaturationSection, Totals};
 use netanvil_proto::watch::State;
 use netanvil_proto::{LiveView, ResultDocument, LEADER_START_TIMEOUT};
-use netanvil_serve::{unix_seconds, Name};
+use netanvil_serve::Name;
 use netanvil_types::text::printable;
 use netanvil_types::{
     ControllerView, Criterion, FailureKind, HoldCommand, Measured, MetricsSummary, NetAnvilError,
@@ -1681,6 +1681,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             };
             agent.error = node.error.clone().filter(|_| node.lost);
             agent.last_seen = Some(node.last_seen);
+            // It can get another one while the test runs.
+            agent.certificate = self.client.certificate(&node.addr);
         }
         self.tell(false);
     }
@@ -1746,7 +1748,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let latest = self.windows.of(&node.id).filter(|_| is_running);
             agents.push(LiveAgent {
                 id: node.id.0.clone(),
-                certificate_until: node.certificate.as_ref().map(|c| unix_seconds(c.until)),
                 active: is_running,
                 total_requests: known.counts.requests,
                 total_errors: known.counts.errors,

@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::client::{Https, NoAnswer, OtherError, Sides, MAX_REPORT_BYTES};
+use crate::client::{Https, NoAnswer, Origin, OtherError, Sides, MAX_REPORT_BYTES};
 use crate::live::{Answer, Question};
 use crate::test_info::{TestId, TestInfo};
 
@@ -40,13 +40,14 @@ pub struct LeaderClient {
 }
 
 impl LeaderClient {
-    /// The `address` is a host and a port. `tls` has the certificate of somebody of this
-    /// `kind`, and decides who is believed to be a leader.
-    pub fn new(address: &str, kind: Kind, tls: Arc<dyn ClientTls>) -> Result<Self, String> {
+    /// The `address` is a host and a port. `tls` has the certificate of somebody who has
+    /// logged in there, and decides who is believed to be that leader. `again` is the command
+    /// for the next login.
+    pub fn new(address: &str, again: String, tls: Arc<dyn ClientTls>) -> Result<Self, String> {
         let sides = Sides {
             this: "this machine",
             certificate: "your certificate",
-            kind,
+            origin: Origin::Login(again),
             other: "a leader-server",
             other_kind: Kind::Server,
         };
@@ -131,6 +132,8 @@ impl LeaderClient {
         };
         Err(match status {
             StatusCode::NOT_FOUND => LeaderError::NotFound,
+            // It does not know which command helps here.
+            StatusCode::FORBIDDEN => LeaderError::Refused(self.https.end_of_login().unwrap_or(why)),
             StatusCode::SERVICE_UNAVAILABLE => LeaderError::Refused(why),
             status if status.is_client_error() => LeaderError::Refused(why),
             _ => LeaderError::NoAnswer(why),

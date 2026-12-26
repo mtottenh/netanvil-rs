@@ -162,13 +162,13 @@ netanvil-cli certs request 10.0.0.2
 netanvil-cli certs request --as leader
 ```
 
-Copy each request to the machine with the CA, under the name of its owner, and sign
-it there. This shows what the certificate will be good for, and asks first:
+Each command shows under which name to copy the request to the machine with the CA, and
+how to sign it there. This shows what the certificate will be good for, and asks first:
 
 ```sh
-netanvil-cli certs sign 10.0.0.2.csr --as agent
-netanvil-cli certs sign 10.0.0.3.csr --as agent
-netanvil-cli certs sign leader1.csr --as leader --name leader1
+netanvil-cli certs sign 10.0.0.2-agent.csr --as agent
+netanvil-cli certs sign 10.0.0.3-agent.csr --as agent
+netanvil-cli certs sign leader1-leader.csr --as leader --name leader1
 ```
 
 Copy each result back to the machine with its key, together with `ca.crt` and
@@ -176,7 +176,7 @@ Copy each result back to the machine with its key, together with `ca.crt` and
 the one that `certs init` has shown, and asks before the machine trusts it:
 
 ```sh
-netanvil-cli certs install 10.0.0.2.crt ca.crt crl.pem
+netanvil-cli certs install 10.0.0.2-agent.crt ca.crt crl.pem
 ```
 
 The output of each command says how to go on. A certificate ends after a while, for
@@ -193,11 +193,12 @@ not necessary, because its keys are of no use for other machines.
 |---|---|---|
 | `agent`, `server` | An agent, and the API of a leader or a test | Clients know that they talk to the right machine |
 | `leader` | The leader | Everything on every agent |
-| `operator` | People who look after a leader | Everything at the API of a leader or a test |
-| `submitter` | People and CI jobs that submit tests | Tests without plugins, and control over their own |
-| `viewer` | People and dashboards that only look | Seeing all tests and results |
-| `signal` | A program that measures something | Sending signals to a running test |
-| `metrics` | Prometheus | Reading metrics |
+| `metrics` | Prometheus | Reading the metrics of agents, and of `test` and `leader` |
+| `operator` | Whoever controls a `test` with `--api-port` while it runs | Everything there |
+| `viewer`, `signal` | A dashboard, and a program that measures something | Looking at such a test, or sending signals to it |
+
+The users of a leader daemon need no certificate from this CA. They log in, see
+[below](#running-as-a-daemon-server-mode).
 
 Two files show how others use these certificates:
 [examples/prometheus.yml](examples/prometheus.yml) and
@@ -233,31 +234,56 @@ runs the controller and distributes the resulting rate across agents each tick.
 
 ### Running as a daemon (server mode)
 
-For repeated or API-driven tests, run the leader as a long-lived server:
+For repeated or API-driven tests, run the leader as a long-lived server. Its API needs a
+certificate, too: `netanvil-cli certs request --as server ADDRESS...`, which is signed like
+the others.
+
+Whoever uses this API logs in with an SSH key. The server has a list of these users, and
+does not start without one. This adds Ann, whose public key is in `ann.pub`:
 
 ```sh
+netanvil-cli users add ann --as operator --ssh-key ann.pub --results-dir results
 netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 --results-dir results
 ```
 
-Its API needs a certificate, too: `netanvil-cli certs request --as server ADDRESS...`.
-Whoever submits tests gets one with `netanvil-cli certs request --as submitter`, or
-`--as operator` for plugins and for the tests of others. The server writes down who has
-done what in `results/audit.jsonl`.
-
-Submit tests via the HTTP API:
+`users add` shows the command for Ann, who runs it on her own machine. It needs `ssh-keygen`,
+which is a part of OpenSSH (8.2 or newer). The fingerprint makes sure that this is the right
+server:
 
 ```sh
-curl --cacert ca.crt --cert operator.crt --key operator.key \
-  -X POST https://leader:8080/tests \
+netanvil-cli login leader.example.com --name ann --ssh-key ~/.ssh/id_ed25519 \
+  --ca-fingerprint sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+```
+
+She gets a certificate for a short time. From then on, `netanvil-cli login` is all that she
+needs for the next one.
+
+| Role | Who has it | What it is good for | A login lasts |
+|---|---|---|---|
+| `operator` | People who look after the server | Everything | 1 day |
+| `submitter` | People and CI jobs that submit tests | Tests without plugins, and control over their own | 8 hours |
+| `viewer` | People and dashboards that only look | Seeing all tests and results | 1 day |
+| `signal` | A program that measures something | Sending signals to a running test | 30 days |
+| `metrics` | Prometheus | Reading metrics | 30 days |
+
+`netanvil-cli users remove ann` takes all this away within seconds, certificates included. The
+server writes down who has done what in `results/audit.jsonl`. netanvil-cli-users(1) and
+netanvil-cli-login(1) have the details.
+
+Submit tests via the HTTP API. `login` shows where these files are:
+
+```sh
+curl --cacert ca.crt --cert client.crt --key client.key \
+  -X POST https://leader.example.com:8080/tests \
   -H 'Content-Type: application/json' \
   -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"type":"Static","rps":5000}}'
 ```
 
-To see the running test, or the next one, on the terminal of any machine with such a
-certificate or that of a `viewer`, down to the threads and logs of each agent:
+Whoever has logged in can also see the running test, or the next one, on the terminal, down
+to the threads and logs of each agent:
 
 ```sh
-netanvil-cli watch --leader leader:8080
+netanvil-cli watch --leader leader.example.com
 ```
 
 The server queues tests and runs them sequentially. While a test is running you

@@ -153,10 +153,10 @@ impl Known {
 /// How a test has ended, and where its result is.
 fn with_its_result(end: &str, info: &TestInfo, url: &str) -> String {
     match &info.not_stored {
-        None => format!("{end}. Its result, for those with a certificate:\n{url}"),
+        None => format!("{end}. Its result, for whoever has logged in:\n{url}"),
         Some(why) => format!(
             "{end}. Its result could not be stored, so it is lost when the leader ends: {why}\n\
-             For those with a certificate:\n{url}"
+             For whoever has logged in:\n{url}"
         ),
     }
 }
@@ -869,7 +869,7 @@ pub mod tests {
         assert_eq!(after(&[stopped], false), ends);
 
         let mut over = answer(TestStatus::Completed, Phase::Finished);
-        let expected = "t-1: the test is completed. Its result, for those with a certificate:\n\
+        let expected = "t-1: the test is completed. Its result, for whoever has logged in:\n\
                         https://url/";
         assert_eq!(after(&[over.clone()], true), expected);
         over.info.not_stored = Some("the disk is full".into());

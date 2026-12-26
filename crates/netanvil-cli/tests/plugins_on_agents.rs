@@ -2,6 +2,7 @@
 
 mod clients;
 mod common;
+mod logins;
 
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use clients::https;
 use common::OutputInTime;
+use logins::Logins;
 use netanvil_certs::testing::machine;
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
@@ -64,8 +66,14 @@ impl Service {
     }
 
     /// Submit a test to this leader daemon, and return why it failed.
-    fn failure_of(&self, plugin: &Plugin, plugin_type: PluginType, url: &str) -> String {
-        let client = https(&machine().dir().files(Kind::Operator));
+    fn failure_of(
+        &self,
+        logins: &Logins,
+        plugin: &Plugin,
+        plugin_type: PluginType,
+        url: &str,
+    ) -> String {
+        let client = https(&logins.files(Kind::Operator));
         let plugin = PluginConfig {
             plugin_type,
             source: plugin.content.clone(),
@@ -114,12 +122,13 @@ impl Cluster {
         self.agents.each_ref().map(|a| a.addr.as_str()).join(",")
     }
 
-    fn daemon(&self) -> Service {
+    fn daemon(&self) -> (Service, Logins) {
         let results = self.dir.path().join("results");
+        let logins = Logins::at(&results);
         let results = results.to_str().unwrap();
         let workers = self.workers();
         let options = ["--workers", &workers, "--results-dir", results];
-        Service::start("leader-server", &options)
+        (Service::start("leader-server", &options), logins)
     }
 
     fn file(&self, name: &str, content: &[u8]) -> PathBuf {
@@ -375,8 +384,8 @@ fn agents_refuse_javascript_unless_they_were_told_to_accept_it() {
         assert!(stderr.contains(expected), "{stderr}");
     }
 
-    let daemon = cluster.daemon();
-    let error = daemon.failure_of(&plugin, PluginType::Js, &url);
+    let (daemon, logins) = cluster.daemon();
+    let error = daemon.failure_of(&logins, &plugin, PluginType::Js, &url);
     assert!(error.contains(reason), "{error}");
     assert!(server.requests().is_empty());
 

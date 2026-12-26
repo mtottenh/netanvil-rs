@@ -275,9 +275,10 @@ The same on two machines:
 
 	netanvil-cli leader --dashboard --workers agent1:9090,agent2:9090 --url http://target:8080/ --rps 5000 --duration 1h --output json > result.json
 
-Look at the test that a leader-server runs, from another machine:
+Look at the test that a leader-server runs, from a machine on which you have logged in there
+(*netanvil-cli-login*(1)):
 
-	netanvil-cli watch --leader leader:8080
+	netanvil-cli watch --leader leader.example:8080
 
 # SEE ALSO
 

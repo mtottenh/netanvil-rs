@@ -439,6 +439,10 @@ fn a_single_field_tells_which_version_a_test_is_for() {
         }
         let timeout = read(protocol, &test).request_timeout();
         assert_eq!(timeout, Duration::from_secs(5), "{protocol}");
+        // Without them, nothing says that it is not from a release, which waited longer.
+        test.as_object_mut().unwrap().remove("connections");
+        let timeout = read(protocol, &test).request_timeout();
+        assert_eq!(timeout, Duration::from_secs(30), "{protocol}");
     }
 }
 

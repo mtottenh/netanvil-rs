@@ -1588,6 +1588,44 @@ mod tests {
         }
     }
 
+    /// The fields that `config` has or could have at `pointer`, which is `path` in the
+    /// words of [`children`]. Some are not in the JSON as long as they have no value, but
+    /// the error about an unknown field names them all.
+    fn possible_fields(config: &Value, pointer: &str, path: &str, found: &mut BTreeSet<String>) {
+        let value = config.pointer(pointer).unwrap();
+        if VALUES.contains(&path) {
+            return;
+        }
+        let mut below = Vec::new();
+        match value {
+            Value::Object(fields) => {
+                let path = match path {
+                    "" => String::new(),
+                    "protocol" => format!("protocol.{}.", fields["type"].as_str().unwrap()),
+                    _ => format!("{path}."),
+                };
+                let mut wrong = config.clone();
+                wrong.pointer_mut(pointer).unwrap()["?"] = Value::Null;
+                let error = serde_json::from_value::<TestConfig>(wrong).unwrap_err();
+                let error = error.to_string();
+                let known = error.split_once("unknown field `?`, expected ");
+                let (_, known) = known.unwrap_or_else(|| panic!("{pointer}: {error}"));
+                // Between backticks.
+                let known = known.split('`').skip(1).step_by(2);
+                found.extend(known.map(|name| format!("{path}{name}")));
+                below.extend(fields.keys().map(|k| (k.clone(), format!("{path}{k}"))));
+            }
+            Value::Array(items) if items.iter().any(Value::is_object) => {
+                let items = 0..items.len();
+                below.extend(items.map(|i| (i.to_string(), format!("{path}.{i}"))));
+            }
+            _ => {}
+        }
+        for (name, path) in below {
+            possible_fields(config, &format!("{pointer}/{name}"), &path, found);
+        }
+    }
+
     fn differing_options(a: &ArgMatches, b: &ArgMatches) -> Vec<String> {
         let command = Command::command();
         let raw = |given: &ArgMatches, id: &str| -> Option<Vec<OsString>> {
@@ -1619,6 +1657,8 @@ mod tests {
             differences(&a, &b, "", &mut changed);
             fields(&a, "", &mut all_fields);
             fields(&b, "", &mut all_fields);
+            possible_fields(&a, "", "", &mut all_fields);
+            possible_fields(&b, "", "", &mut all_fields);
         }
 
         let command = Command::command();

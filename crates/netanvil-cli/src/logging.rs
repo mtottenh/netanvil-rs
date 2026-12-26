@@ -115,8 +115,12 @@ impl<S: Subscriber> Layer<S> for Capture {
         let mut about = AboutNode::default();
         event.record(&mut about);
         if let Some(node) = about.0 {
-            let rest = text.strip_suffix(&format!(" node={node}"));
-            text = format!("{node}: {}", rest.unwrap_or(&text));
+            // The fields come after the message, which may say anything.
+            let field = format!(" node={node}");
+            if let Some(at) = text.rfind(&field) {
+                text.replace_range(at..at + field.len(), "");
+            }
+            text = format!("{node}: {text}");
         }
         let level = match *event.metadata().level() {
             tracing::Level::ERROR => Level::Error,
@@ -209,15 +213,18 @@ mod tests {
             tracing::debug!(error = %"no route", "trying again");
             // It is about that one, which the end of a long line cannot say.
             tracing::error!(node = %"lg-1", "does not have the test any more");
+            tracing::warn!(node = %"lg-1", kind = "broken", "failed: node=lg-1 is");
         });
         let expected = "cannot keep up dropped=7 what=\"a b\"";
         let gone = "lg-1: does not have the test any more";
+        let failed = "lg-1: failed: node=lg-1 is kind=\"broken\"";
         assert_eq!(
             lines,
             [
                 (Level::Warn, Some(Role::Worker(3)), expected.into()),
                 (Level::Debug, None, "trying again error=no route".into()),
-                (Level::Error, None, gone.into())
+                (Level::Error, None, gone.into()),
+                (Level::Warn, None, failed.into())
             ]
         );
     }

@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use netanvil_core::WorkerCommand;
@@ -98,8 +98,8 @@ pub fn routes<C: Controls>() -> Routes<C> {
         change,
     } = C::NEEDED;
     Routes::default()
-        .add(metrics, route!(get_metrics::<C>))
-        .add(metrics, route!(get_metrics_prometheus::<C>))
+        .add_large(metrics, route!(get_metrics::<C>))
+        .add_large(metrics, route!(get_metrics_prometheus::<C>))
         .add(look, route!(get_status::<C>))
         .add_large(look, route!(get_controller::<C>))
         .add(signal, route!(put_signal::<C>))
@@ -135,16 +135,21 @@ async fn get_status<C: Controls>(State(controls): State<C>) -> Json<TestStatus> 
          description = "Or, before there are any: `{\"ok\": false, \"error\": \"no metrics yet\"}`"),
     ),
     tag = "control")]
-async fn get_metrics<C: Controls>(State(controls): State<C>, caller: Caller) -> Response {
-    match controls.shown().get_metrics() {
-        Some(mut metrics) => {
-            if !caller.may(C::NEEDED.change) {
-                metrics.totals.hide_messages();
-            }
-            Json(metrics).into_response()
+async fn get_metrics<C: Controls>(
+    State(controls): State<C>,
+    caller: Caller,
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    let Some(mut metrics) = controls.shown().get_metrics() else {
+        return Ok(Json(ApiResponse::error("no metrics yet")).into_response());
+    };
+    let view = move || {
+        if !caller.may(C::NEEDED.change) {
+            metrics.totals.hide_messages();
         }
-        None => Json(ApiResponse::error("no metrics yet")).into_response(),
-    }
+        Ok(metrics)
+    };
+    answers.make(None, view).await
 }
 
 /// The same for Prometheus.
@@ -154,9 +159,10 @@ async fn get_metrics<C: Controls>(State(controls): State<C>, caller: Caller) -> 
 async fn get_metrics_prometheus<C: Controls>(
     State(controls): State<C>,
     own: OwnCertificate,
-) -> impl IntoResponse {
-    let body = controls.shown().prometheus() + &own.exposition(&[]);
-    ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    let text = move || controls.shown().prometheus() + &own.exposition(&[]);
+    answers.make_text(prometheus::CONTENT_TYPE, text).await
 }
 
 /// The older name of `PUT /hold`.
@@ -219,13 +225,12 @@ async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseRe
     tag = "control")]
 async fn get_controller<C: Controls>(
     State(controls): State<C>,
-    caller: Caller,
     answers: LargeAnswers,
 ) -> Result<Response, Refused> {
     let command = |response_tx| WorkerCommand::ControllerInfo { response_tx };
     // It can have any number of steps.
     let view = ask(&controls, Purpose::Look, command);
-    answers.send::<ControllerView>(&caller, view).await
+    answers.send::<ControllerView>(view).await
 }
 
 /// Change the rate controller. `GET /controller` has the actions and their fields.

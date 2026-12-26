@@ -20,11 +20,11 @@ use netanvil_proto::{
     UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    elsewhere, json as send_json, route, timestamp, About, ApiResponse, Caller, Explain, JsonBody,
-    LargeAnswers, Path, Permission, Query, Refused, Route, Routes, Service,
+    elsewhere, route, timestamp, About, ApiResponse, Caller, Explain, JsonBody, LargeAnswers, Path,
+    Permission, Query, Refused, Route, Routes, Service,
 };
 use netanvil_types::old_format::{explain_test, IF_LARGE};
-use netanvil_types::{ControllerView, TestConfig, HIDDEN};
+use netanvil_types::{ControllerView, TestConfig, WithoutContent, HIDDEN};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::agents::{AgentStatus, PastUse};
@@ -66,13 +66,13 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
     let change = Permission::ControlOwnTests;
     Routes::default()
         .health()
-        .add(metrics, route!(get_metrics_prometheus))
+        .add_large(metrics, route!(get_metrics_prometheus))
         .add_large(look, route!(list_tests))
         .add_large(look, route!(get_test))
         .add_large(look, route!(get_result))
-        .add(look, route!(get_metrics))
+        .add_large(look, route!(get_metrics))
         .add_large(look, route!(get_controller))
-        .add(look, route!(list_agents))
+        .add_large(look, route!(list_agents))
         .add_large(submit, route!(create_test))
         .add(signal, route!(put_signal))
         .add(change, route!(cancel_test))
@@ -274,10 +274,10 @@ async fn list_tests(
     answers: LargeAnswers,
     Query(params): Query<ListTestsQuery>,
 ) -> Result<Response, Refused> {
-    let client = caller.clone();
-    // There can be thousands.
-    let list = elsewhere(move || Ok(tests(&state, &caller, &params)));
-    answers.send(&client, list).await
+    // There can be thousands, and each is read for the list, whatever it is to show.
+    let size = state.queue.size_of_list();
+    let list = move || Ok(tests(&state, &caller, &params));
+    answers.make(Some(size), list).await
 }
 
 fn tests(state: &LeaderApiState, caller: &Caller, params: &ListTestsQuery) -> Tests {
@@ -317,40 +317,44 @@ async fn get_test(
 ) -> Result<Response, Refused> {
     let id = TestId(id);
     let size = state.queue.size_of_entry(&id);
-    let place = answers.wait(&caller, size).await?;
-    // The work goes on if the client hangs up, and then needs the place as well.
-    let answer = move || Ok(send_json(test_json(&state, &caller, &id)?, place));
-    elsewhere(answer).await
+    let test = move || shown_test(&state, &caller, &id);
+    answers.make(Some(size), test).await
 }
 
-fn test_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec<u8>, Refused> {
-    #[derive(Serialize)]
-    struct Shown {
-        #[serde(flatten)]
-        info: TestInfo,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        progress: Option<LiveView>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        config: Option<Config>,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum Config {
-        All(Box<TestConfig>),
-        WithoutContent(Value),
-    }
+/// `GET /tests/{id}`.
+#[derive(Serialize)]
+struct ShownTest {
+    #[serde(flatten)]
+    info: TestInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<LiveView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<ShownConfig>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ShownConfig {
+    All(Box<TestConfig>),
+    WithoutContent(WithoutContent),
+}
+
+fn shown_test(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<ShownTest, Refused> {
     let mut info = state.queue.get_info(id).ok_or_else(no_such_test)?;
-    let progress = state.queue.get_progress(id);
+    let mut progress = state.queue.get_progress(id);
     let sees_all = sees_all(caller, &info);
     if !sees_all {
         hide_errors(&mut info, None);
+        if let Some(progress) = &mut progress {
+            progress.totals.hide_messages();
+        }
     }
 
     let config = state.queue.get_entry(id).map(|entry| match sees_all {
-        true => Config::All(entry.config.into()),
-        false => Config::WithoutContent(entry.config.without_content()),
+        true => ShownConfig::All(entry.config.into()),
+        false => ShownConfig::WithoutContent(WithoutContent(entry.config)),
     });
-    to_json(&Shown {
+    Ok(ShownTest {
         info,
         progress,
         config,
@@ -373,12 +377,11 @@ async fn get_result(
     let id = TestId(id);
     // It has a verdict on every criterion of the test.
     let size = state.queue.size_of_entry(&id);
-    let place = answers.wait(&caller, size).await?;
-    let answer = move || Ok(send_json(result_json(&state, &caller, &id)?, place));
-    elsewhere(answer).await
+    let result = move || shown_result(&state, &caller, &id);
+    answers.make(Some(size), result).await
 }
 
-fn result_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec<u8>, Refused> {
+fn shown_result(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Finished, Refused> {
     let finished = state.queue.get_finished(id);
     let Some((mut info, mut result)) = finished else {
         return Err(match state.queue.get_info(id) {
@@ -389,7 +392,7 @@ fn result_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<V
     if !sees_all(caller, &info) {
         hide_errors(&mut info, result.as_mut());
     }
-    to_json(&Finished {
+    Ok(Finished {
         id: info.id,
         status: info.status,
         started_at: info.started_at,
@@ -398,11 +401,6 @@ fn result_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<V
         not_stored: info.not_stored,
         result,
     })
-}
-
-fn to_json(shown: &impl Serialize) -> Result<Vec<u8>, Refused> {
-    let json = serde_json::to_vec(shown);
-    json.map_err(|e| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// The latest numbers of a running test.
@@ -415,8 +413,9 @@ fn to_json(shown: &impl Serialize) -> Result<Vec<u8>, Refused> {
 async fn get_metrics(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    answers: LargeAnswers,
     Path(id): Path<String>,
-) -> Answer<LiveView> {
+) -> Result<Response, Refused> {
     let id = TestId(id);
     let Some(mut progress) = state.queue.get_progress(&id) else {
         return Err(Refused::not_found(
@@ -427,7 +426,7 @@ async fn get_metrics(
     if !test.is_some_and(|test| sees_all(&caller, &test)) {
         progress.totals.hide_messages();
     }
-    Ok(Json(progress))
+    answers.make(None, || Ok(progress)).await
 }
 
 /// The older name of `PUT /tests/{id}/hold`.
@@ -506,7 +505,6 @@ async fn delete_hold(
     tag = "tests")]
 async fn get_controller(
     State(state): State<Arc<LeaderApiState>>,
-    caller: Caller,
     answers: LargeAnswers,
     Path(id): Path<String>,
 ) -> Result<Response, Refused> {
@@ -519,7 +517,7 @@ async fn get_controller(
             .map_err(Refused::conflict)?;
         Ok(view)
     };
-    answers.send(&caller, view).await
+    answers.send(view).await
 }
 
 /// Change the rate controller of a running test. `GET` on the same path has the actions
@@ -616,11 +614,16 @@ async fn cancel_test(
         (status = 200, body = Agents),
     ),
     tag = "agents")]
-async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Agents> {
-    let agents = state.leader_metrics.agents().lock().unwrap();
-    Json(Agents {
-        agents: agents.iter().map(describe_agent).collect(),
-    })
+async fn list_agents(
+    State(state): State<Arc<LeaderApiState>>,
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    let agents = move || {
+        let agents = state.leader_metrics.agents().lock().unwrap();
+        let agents = agents.iter().map(describe_agent).collect();
+        Ok(Agents { agents })
+    };
+    answers.make(None, agents).await
 }
 
 fn describe_agent(agent: &AgentStatus) -> Agent {

@@ -204,7 +204,12 @@ pub(crate) async fn require(
     if !asked.client.may(needed) {
         return guard.deny(&asked);
     }
-    if !is_read_only(request.method()) {
+    let reads = is_read_only(request.method());
+    let next = Handler {
+        next,
+        must_be_small: reads && request.extensions().get::<Places>().is_none(),
+    };
+    if !reads {
         request = match read_body(request, &guard.limits).await {
             Ok(request) => request,
             Err(e) => return refuse(e),
@@ -233,6 +238,25 @@ pub(crate) async fn require(
         response
     });
     recorded.await.expect("nothing in it panics")
+}
+
+/// What answers a request that has got through.
+struct Handler {
+    next: Next,
+    /// A client can ask for it any number of times and leave the answers unread.
+    must_be_small: bool,
+}
+
+impl Handler {
+    async fn run(self, request: Request) -> Response {
+        let response = self.next.run(request).await;
+        // No client can do anything about that. It is for those who add a route.
+        debug_assert!(
+            !self.must_be_small || !is_large(HttpBody::size_hint(response.body()).upper()),
+            "this route needs `add_large`, and `LargeAnswers` for its answers"
+        );
+        response
+    }
 }
 
 /// Say that something is not there. Whoever may do nothing is refused as anywhere

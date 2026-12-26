@@ -39,6 +39,10 @@ struct Inner {
     repeated: Mutex<HashMap<Event, Option<Occurrence>>>,
 }
 
+/// By this, a log can tell the lines of an [`Audit`] from all others. It has to write all
+/// of them.
+pub const AUDIT_TARGET: &str = "netanvil_serve::audit";
+
 /// What an answer is about, if the path of the request does not say so. A handler adds
 /// it to its answer with [`axum::Extension`].
 #[derive(Debug, Clone)]
@@ -154,8 +158,8 @@ impl Inner {
         };
         let line = in_ascii(&serde_json::to_string(&line).expect("nothing in it can fail"));
         match event.error {
-            Some(_) => tracing::warn!("audit: {line}"),
-            None => tracing::info!("audit: {line}"),
+            Some(_) => tracing::warn!(target: AUDIT_TARGET, "audit: {line}"),
+            None => tracing::info!(target: AUDIT_TARGET, "audit: {line}"),
         }
         if let Some(path) = &self.file {
             let path = path.lock().unwrap();

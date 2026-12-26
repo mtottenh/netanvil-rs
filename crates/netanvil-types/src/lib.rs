@@ -52,7 +52,7 @@ pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result, MORE_FILES};
 pub use failure::{FailureKind, FirstError, FirstErrors};
-pub use hidden::HIDDEN;
+pub use hidden::{WithoutContent, HIDDEN};
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{

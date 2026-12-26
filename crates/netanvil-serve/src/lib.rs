@@ -48,10 +48,10 @@ pub use answer::{
     shortened, shortened_to, without_values, ApiResponse, Explain, JsonBody, Path, Query, Refused,
     MAX_ERROR_BYTES,
 };
-pub use audit::{timestamp, About, Audit};
+pub use audit::{timestamp, About, Audit, AUDIT_TARGET};
 pub use bodies::{
-    elsewhere, json, work_on, JsonSize, LargeAnswers, Place, StillGood, MAX_BODY_BYTES,
-    MAX_COMMAND_BYTES, MAX_VALUES,
+    elsewhere, work_on, JsonSize, LargeAnswers, StillGood, MAX_BODY_BYTES, MAX_COMMAND_BYTES,
+    MAX_VALUES,
 };
 pub use ends::{unix_seconds, OwnCertificate};
 pub use health::HealthPort;

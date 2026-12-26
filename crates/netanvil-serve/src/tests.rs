@@ -26,10 +26,9 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    elsewhere, json as answer_with, route, work_on, About, Access, ApiResponse, Audit, Caller,
-    ClientAddress, JsonBody, Kind, LargeAnswers, OwnCertificate, Path, Permission, Port, Query,
-    Refused, RevocationList, Route, Routes, ServerTls, Service, MAX_BODY_BYTES, MAX_COMMAND_BYTES,
-    MAX_VALUES,
+    route, work_on, About, Access, ApiResponse, Audit, Caller, ClientAddress, JsonBody, Kind,
+    LargeAnswers, OwnCertificate, Path, Permission, Port, Query, Refused, RevocationList, Route,
+    Routes, ServerTls, Service, MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_VALUES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -253,7 +252,7 @@ fn undocumented_routes() -> Routes {
     Routes::default()
         .health()
         .add(ReadMetrics, route!(get_metrics))
-        .add(ReadMetrics, route!(long))
+        .add_large(ReadMetrics, route!(long))
         .add(ReadTests, route!(see))
         .add(PushSignal, route!(signal))
         .add_large(SubmitTest, route!(length))
@@ -1359,13 +1358,13 @@ type Made = Arc<std::sync::atomic::AtomicUsize>;
 #[utoipa::path(get, path = "/large", responses((status = 200)))]
 async fn get_large(
     State(made): State<Made>,
-    caller: Caller,
     answers: LargeAnswers,
 ) -> Result<axum::response::Response, Refused> {
-    let place = answers.wait(&caller, LONG as u64).await?;
-    made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let text = elsewhere(|| vec![b' '; LONG]).await;
-    Ok(answer_with(text, place))
+    let text = move || {
+        made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(" ".repeat(LONG))
+    };
+    answers.make(Some(LONG as u64), text).await
 }
 
 /// They would take any amount of memory, since a client can leave them unread.
@@ -1406,7 +1405,6 @@ fn a_client_gets_one_large_answer_at_a_time() {
 #[utoipa::path(get, path = "/any/{length}", responses((status = 200)))]
 async fn get_any(
     State(made): State<Made>,
-    caller: Caller,
     answers: LargeAnswers,
     Path(length): Path<usize>,
 ) -> Result<axum::response::Response, Refused> {
@@ -1414,7 +1412,68 @@ async fn get_any(
         made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(" ".repeat(length))
     };
-    answers.send(&caller, text).await
+    answers.send(text).await
+}
+
+/// Works for a while on each one that is large, and says how many it has worked on at the
+/// same time.
+#[utoipa::path(get, path = "/slow/{bytes}", responses((status = 200)))]
+async fn get_slow(
+    State(making): State<Made>,
+    answers: LargeAnswers,
+    Path(bytes): Path<u64>,
+) -> Result<axum::response::Response, Refused> {
+    let text = move || {
+        let others = making.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(A_WHILE);
+        making.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(others)
+    };
+    answers.make(Some(bytes), text).await
+}
+
+/// Each takes several times its size in memory until it is made.
+#[test]
+fn one_large_answer_is_made_at_a_time() {
+    let at_a_time = |bytes: usize| {
+        let service = bind(Port::LeaderServer);
+        let routes = Routes::default().add_large(Permission::ReadTests, route!(get_slow));
+        let addr = serve(service, routes.with_state(Made::default()));
+        let ask = |kind| {
+            let request =
+                format!("GET /slow/{bytes} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            std::thread::spawn(move || exchange(addr, kind, &request))
+        };
+        let all = ["viewer:ann", "viewer:bob", "viewer:carl"].map(ask);
+        let others = all.map(|answer| {
+            let answer = answer.join().unwrap();
+            let (_, others) = answer.split_once("\r\n\r\n").unwrap();
+            others.parse::<usize>().unwrap()
+        });
+        others.into_iter().max().unwrap() + 1
+    };
+    assert_eq!(at_a_time(LONG), 1);
+    // Nobody waits for others with a small one.
+    assert_eq!(at_a_time(1), 3);
+}
+
+/// Forgets that there can be many.
+#[utoipa::path(get, path = "/list", responses((status = 200)))]
+async fn get_list() -> String {
+    " ".repeat(LONG)
+}
+
+#[test]
+fn a_large_answer_without_a_place_is_noticed_in_tests() {
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add(Permission::ReadTests, route!(get_list));
+    let addr = serve(service, routes);
+    let request = "GET /list HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let mut stream = connect(addr, Some("viewer:ann"));
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(answer.is_empty(), "{} bytes", answer.len());
 }
 
 #[test]

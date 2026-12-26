@@ -284,7 +284,11 @@ impl ResultStore {
 
     /// All stored tests in the order of submission.
     pub fn list(&self) -> Vec<TestInfo> {
-        self.index.iter().map(|t| t.info.clone()).collect()
+        self.infos().cloned().collect()
+    }
+
+    pub(crate) fn infos(&self) -> impl Iterator<Item = &TestInfo> {
+        self.index.iter().map(|t| &t.info)
     }
 
     pub fn info(&self, id: &TestId) -> Option<&TestInfo> {

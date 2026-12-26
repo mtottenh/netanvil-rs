@@ -455,6 +455,15 @@ impl TestQueue {
         })
     }
 
+    /// About how much [`list`](Self::list) returns, in bytes.
+    pub fn size_of_list(&self) -> u64 {
+        // Usual for a test that has not failed.
+        const USUAL: usize = 512;
+        let inner = self.lock();
+        let size = |test: &TestInfo| USUAL + test.error.as_ref().map_or(0, String::len);
+        inner.infos().map(|test| size(test) as u64).sum()
+    }
+
     /// How much [`get_entry`](Self::get_entry) has to read, in bytes.
     pub fn size_of_entry(&self, id: &TestId) -> u64 {
         let inner = self.lock();
@@ -1037,16 +1046,24 @@ impl QueueInner {
         self.unstored.iter().find(|t| t.info.id == *id)
     }
 
-    fn list(&self) -> Vec<TestInfo> {
-        // The state in memory is newer than the stored one.
+    /// The state in memory, which is newer than the stored one.
+    fn in_memory(&self) -> impl Iterator<Item = &TestInfo> {
         let running = self.running.iter().map(|r| &r.entry.info);
-        let in_memory = running
+        running
             .chain(self.pending.iter().map(|e| &e.info))
-            .chain(self.unstored.iter().map(|t| &t.info));
+            .chain(self.unstored.iter().map(|t| &t.info))
+    }
+
+    /// All that is known of all tests, of some of them twice.
+    fn infos(&self) -> impl Iterator<Item = &TestInfo> {
+        self.store.infos().chain(self.in_memory())
+    }
+
+    fn list(&self) -> Vec<TestInfo> {
         let mut all = self.store.list();
         let places = all.iter().enumerate();
         let places: HashMap<_, _> = places.map(|(at, test)| (test.id.clone(), at)).collect();
-        for test in in_memory {
+        for test in self.in_memory() {
             match places.get(&test.id) {
                 Some(at) => all[*at] = test.clone(),
                 None => all.push(test.clone()),

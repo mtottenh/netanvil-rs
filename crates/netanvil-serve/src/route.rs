@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::handler::Handler;
 use axum::http::{Method, StatusCode};
@@ -128,7 +129,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     /// Panics if there is such a route, if a permission that is only for looking at
     /// something would change something, and after [`Self::docs`].
     ///
-    /// Bodies can have up to [`MAX_COMMAND_BYTES`](crate::MAX_COMMAND_BYTES).
+    /// Bodies can have up to [`MAX_COMMAND_BYTES`](crate::MAX_COMMAND_BYTES), and what a
+    /// client can `GET` is not much longer, however much there is: see [`Self::add_large`].
     pub fn add<H: Handler<T, S>, T: 'static>(
         self,
         permission: Permission,
@@ -138,10 +140,11 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 
     /// The same for a route whose bodies can have up to
-    /// [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES), or whose answers are as large
-    /// ([`LargeAnswers`](crate::LargeAnswers)). The handler must do nothing that takes long
-    /// with one of them, except in [`work_on`](crate::work_on) and
-    /// [`elsewhere`](crate::elsewhere).
+    /// [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES), or whose answers can be large, as those
+    /// with a list of anything are. The handler works on a body in
+    /// [`work_on`](crate::work_on) or [`JsonBody`](crate::JsonBody), and makes an answer
+    /// with [`LargeAnswers`](crate::LargeAnswers), which see to it that not too much of
+    /// this happens at a time.
     pub fn add_large<H: Handler<T, S>, T: 'static>(
         self,
         permission: Permission,
@@ -216,7 +219,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
              there is no room for it at the moment."
                 .into(),
         );
-        let html = page(title, &self.documentation);
+        // All who read it at the same time get the same one.
+        let html = Bytes::from(page(title, &self.documentation));
         let show = move || std::future::ready(Html(html.clone()));
         let page = get(show).layer(from_fn(sandbox));
         self.push(Method::GET, DOCS.into(), permission, page, false)

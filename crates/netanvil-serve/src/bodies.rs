@@ -1,4 +1,4 @@
-//! Large bodies: how many there can be at a time, and where they are worked on.
+//! Large bodies and answers: how many there can be at a time, and where they are worked on.
 //!
 //! A service has one thread, on which it also answers those who control a running
 //! test. A test can contain a plugin of many megabytes, so reading one takes a while and
@@ -11,13 +11,19 @@
 //! - Work on a body is done on another thread ([`work_on`]), and at one large body of a
 //!   route at a time. The place is held until that is done.
 //!
+//! The same holds for large answers ([`LargeAnswers`]): one at a time is made, on another
+//! thread, and it has its place until the client has received it.
+//!
+//! Whatever reads or makes something large goes through one of these two. They are also
+//! what gives the memory back.
+//!
 //! Commands are small and need no place, so they never wait for any of this.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::panic::resume_unwind;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -26,10 +32,10 @@ use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as Turns, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::guard::Peer;
-use crate::{Caller, Name, Refused, Service};
+use crate::{Name, Refused, Service};
 
 /// Largest accepted body where one can be large. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -49,14 +55,14 @@ const LARGE: u64 = 256 * 1024;
 pub(crate) struct Places {
     all: Arc<Semaphore>,
     of_clients: Arc<Mutex<HashMap<Name, Weak<Semaphore>>>>,
-    turn: Arc<Mutex<()>>,
+    turn: Arc<Turns<()>>,
 }
 
 /// A place for something large, until it is dropped.
-pub struct Place {
+pub(crate) struct Place {
     _of_client: OwnedSemaphorePermit,
     _one: OwnedSemaphorePermit,
-    turn: Arc<Mutex<()>>,
+    turn: Arc<Turns<()>>,
 }
 
 impl Places {
@@ -102,10 +108,9 @@ impl Places {
 }
 
 impl Place {
-    /// Wait until no other large body of this route is worked on.
-    fn turn(&self) -> MutexGuard<'_, ()> {
-        // Whatever has gone wrong with another one says nothing about this one.
-        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Wait until nothing else large of this route is worked on.
+    async fn turn(&self) -> OwnedMutexGuard<()> {
+        self.turn.clone().lock_owned().await
     }
 }
 
@@ -146,8 +151,12 @@ pub async fn work_on<R: Send + 'static>(
     }
     let peer = parts.extensions.remove();
     let client = StillGood(Some(peer.ok_or_else(Refused::unknown_client)?));
+    let turn = match &place {
+        Some(place) => Some(place.turn().await),
+        None => None,
+    };
     let on_its_own = move || {
-        let _turn = place.as_ref().map(|place| place.turn());
+        let _turn = turn;
         if JsonSize::of_json(&body).values() > MAX_VALUES {
             return Err(Refused::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -242,61 +251,138 @@ impl io::Write for JsonSize {
     }
 }
 
-/// For routes that answer with something as large as the bodies that they get.
-pub struct LargeAnswers(Places, Peer);
+/// For routes that answer with something that can be large: a whole test or its result, or
+/// a list of any number of things.
+pub struct LargeAnswers {
+    places: Places,
+    peer: Peer,
+}
 
 impl<S: Send + Sync> FromRequestParts<S> for LargeAnswers {
     type Rejection = Refused;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refused> {
         let places = parts.extensions.get().cloned();
-        let places = places.expect("the route was added as a large one");
         let peer = parts.extensions.get().cloned();
-        Ok(Self(places, peer.ok_or_else(Refused::unknown_client)?))
+        Ok(Self {
+            places: places.expect("the route was added as a large one"),
+            peer: peer.ok_or_else(Refused::unknown_client)?,
+        })
     }
 }
 
+/// The place of an answer, and its turn.
+type Entered = (Place, OwnedMutexGuard<()>);
+
 impl LargeAnswers {
-    /// Wait until this client has received the large answer before, if this one has so
-    /// many bytes that it matters. The answer has to hold the place: see [`json`].
-    pub async fn wait(&self, client: &Caller, bytes: u64) -> Result<Option<Place>, Refused> {
-        if !is_large(Some(bytes)) {
-            return Ok(None);
-        }
-        let place = self.0.wait_for(&client.who().name, Service::BODY_TIMEOUT);
-        let place = place.await?;
-        // The one before can have taken a while.
-        self.1.check()?;
-        Ok(Some(place))
+    /// Answer with this as JSON. It is made on another thread, and can take long.
+    ///
+    /// `bytes` is about how large the answer is, or that from which it is made. `None` if
+    /// nobody knows, which counts as large. A large one is made as soon as this client has
+    /// received the one before, and nobody else has one made.
+    pub async fn make<T: Serialize>(
+        self,
+        bytes: Option<u64>,
+        make: impl FnOnce() -> Result<T, Refused> + Send + 'static,
+    ) -> Result<Response, Refused> {
+        let write = move || to_json(&make()?);
+        self.write("application/json", bytes, write).await
     }
 
-    /// Answer with this as JSON, for something whose size nobody knows before. While that
-    /// is made, there is a place for it in any case.
-    pub async fn send<T: Serialize + Send + 'static>(
-        &self,
-        client: &Caller,
-        make: impl Future<Output = Result<T, Refused>>,
+    /// The same for text of another type.
+    pub async fn make_text(
+        self,
+        content_type: &'static str,
+        make: impl FnOnce() -> String + Send + 'static,
     ) -> Result<Response, Refused> {
-        let place = self.wait(client, u64::MAX).await?;
-        let made = make.await?;
-        let written = elsewhere(move || (serde_json::to_vec(&made), place)).await;
-        let (json, place) = written;
-        let failed =
-            |e: serde_json::Error| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        Ok(self::json(json.map_err(failed)?, place))
+        let write = move || Ok(make().into_bytes());
+        self.write(content_type, None, write).await
     }
+
+    /// The same for something that somebody else makes, and whose size nobody knows.
+    pub async fn send<T: Serialize + Send + 'static>(
+        self,
+        made: impl Future<Output = Result<T, Refused>>,
+    ) -> Result<Response, Refused> {
+        let entered = self.enter().await?;
+        let made = made.await?;
+        let write = move || to_json(&made);
+        self.written("application/json", Some(entered), false, write)
+            .await
+    }
+
+    async fn write(
+        self,
+        content_type: &'static str,
+        bytes: Option<u64>,
+        write: impl FnOnce() -> Result<Vec<u8>, Refused> + Send + 'static,
+    ) -> Result<Response, Refused> {
+        let entered = match is_large(bytes) {
+            true => Some(self.enter().await?),
+            false => None,
+        };
+        let known_as_large = bytes.is_some() && entered.is_some();
+        self.written(content_type, entered, known_as_large, write)
+            .await
+    }
+
+    async fn enter(&self) -> Result<Entered, Refused> {
+        let place = self.place().await?;
+        let turn = place.turn().await;
+        // It can have taken a while.
+        self.peer.check()?;
+        Ok((place, turn))
+    }
+
+    async fn place(&self) -> Result<Place, Refused> {
+        let caller = self.peer.client.caller.as_ref();
+        let name = &caller.map_err(|_| Refused::unknown_client())?.who().name;
+        self.places.wait_for(name, Service::BODY_TIMEOUT).await
+    }
+
+    async fn written(
+        &self,
+        content_type: &'static str,
+        entered: Option<Entered>,
+        known_as_large: bool,
+        write: impl FnOnce() -> Result<Vec<u8>, Refused> + Send + 'static,
+    ) -> Result<Response, Refused> {
+        // It goes on if the client hangs up, and keeps its place meanwhile.
+        let on_its_own = move || {
+            let written = write();
+            let is_large = |text: &Vec<u8>| is_large(Some(text.len() as u64));
+            if known_as_large || written.as_ref().is_ok_and(is_large) {
+                give_back_memory();
+            }
+            (written, entered.map(|(place, _turn)| place))
+        };
+        let (written, place) = elsewhere(on_its_own).await;
+        let text = written?;
+        let place = match place {
+            // Whoever does not read a small one takes no memory that matters.
+            _ if !is_large(Some(text.len() as u64)) => None,
+            None => Some(self.place().await?),
+            place => place,
+        };
+        Ok(answer(content_type, text, place))
+    }
+}
+
+fn to_json(value: &impl Serialize) -> Result<Vec<u8>, Refused> {
+    let json = serde_json::to_vec(value);
+    json.map_err(|e| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// An answer that holds a place until it has been sent. For a small one, that is at once.
-pub fn json(json: Vec<u8>, place: Option<Place>) -> Response {
+fn answer(content_type: &'static str, text: Vec<u8>, place: Option<Place>) -> Response {
     struct Held(Vec<u8>, #[allow(dead_code)] Option<Place>);
     impl AsRef<[u8]> for Held {
         fn as_ref(&self) -> &[u8] {
             &self.0
         }
     }
-    let body = Body::from(Bytes::from_owner(Held(json, place)));
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    let body = Body::from(Bytes::from_owner(Held(text, place)));
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 #[cfg(test)]

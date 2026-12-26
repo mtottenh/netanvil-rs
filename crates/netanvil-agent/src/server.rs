@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::Json;
 use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::text::printable;
@@ -25,8 +26,8 @@ use netanvil_api::{document, SharedState};
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
-    route, Access, ApiResponse, Caller, ClientAddress, Explain, HealthPort, JsonBody, Permission,
-    Port, Refused, Route, Routes, Service,
+    route, Access, ApiResponse, Caller, ClientAddress, Explain, HealthPort, JsonBody, LargeAnswers,
+    Permission, Port, Refused, Route, Routes, Service,
 };
 
 use crate::cluster;
@@ -178,7 +179,7 @@ fn routes() -> Routes<Agent> {
     let drive = Permission::DriveAgent;
     let routes = control::routes()
         .add_large(drive, route!(post_test_start))
-        .add(drive, route!(get_test_result))
+        .add_large(drive, route!(get_test_result))
         .add(drive, route!(get_info));
     cluster::add_to(routes).docs(drive, "NetAnvil: agent")
 }
@@ -338,16 +339,23 @@ fn rejected(error: StartError) -> Refused {
         (status = 404, body = ApiResponse, description = "There is none, or the test has failed"),
     ),
     tag = "agent")]
-async fn get_test_result(State(state): State<Agent>) -> Result<Json<ResultDocument>, Refused> {
+async fn get_test_result(
+    State(state): State<Agent>,
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    answers.make(None, move || test_result(&state)).await
+}
+
+fn test_result(state: &Agent) -> Result<ResultDocument, Refused> {
     let node = state.lock();
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());
     let Outcome { result, error, .. } =
         outcome.ok_or_else(|| Refused::not_found("no test result available"))?;
     match (result, error) {
         // The test failed, but what is known of it may still help. It says what is missing.
-        (Some(r), Some(_)) if r.stuck_threads > 0 => Ok(Json(document(r, None, None))),
+        (Some(r), Some(_)) if r.stuck_threads > 0 => Ok(document(r, None, None)),
         (_, Some(e)) => Err(Refused::not_found(format!("the last test failed: {e}"))),
-        (Some(r), None) => Ok(Json(document(r, None, None))),
+        (Some(r), None) => Ok(document(r, None, None)),
         (None, None) => Err(Refused::not_found("no test result available")),
     }
 }

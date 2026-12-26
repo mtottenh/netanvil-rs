@@ -2060,11 +2060,12 @@ refused. Only the agent that somebody looks at has all of its threads in there, 
 others those in trouble. An answer has at most about half a megabyte, or one snapshot
 if that is larger, and the rest comes with the next one. Whoever may read tests may
 read this, too, except for [what is hidden](#services-and-permissions) from them.
-Lines about who uses a service, with its audit log, and about the other tests of a
-leader daemon are not in there for anybody: whoever runs a daemon or an agent finds
-them in its own log. A test that is over can be looked at until the next one begins.
-Whoever looks at it then sees the rest of it: it goes when they have not asked for 10
-seconds.
+Of the log, only the lines of some modules are in there: those that generate the load, and
+that say how a test and its machines are doing (`ABOUT_A_TEST` in the CLI). Any other line
+could be about those who use a service, about their certificates or about other tests, so
+only whoever runs a daemon or an agent finds it, in its own log. None of them is from
+before the test. A test that is over can be looked at until the next one begins. Whoever
+looks at it then sees the rest of it: it goes when they have not asked for 10 seconds.
 
 `watch` asks once a second over one connection. A stream would make the figures at
 most a second younger, and need more on both sides: what to leave out for a slow

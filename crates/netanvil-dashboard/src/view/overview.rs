@@ -13,8 +13,8 @@ use super::parts::*;
 use super::Page;
 use crate::app::{App, Item};
 use crate::findings::{
-    awaited, catches_up, is_low, may_be_unsent, of_target, seconds, waits_for_connections,
-    word_of_thread, Problem, Side, Word,
+    awaited, catches_up, is_low, may_be_unsent, needs_of, of_target, seconds,
+    waits_for_connections, word_of_thread, Problem, Side, Word,
 };
 use crate::fmt;
 use crate::model::{median, Place};
@@ -355,7 +355,7 @@ impl Page<'_> {
             // That says why it is less, and there is no room for both.
             text = match waiting.filter(|_| word == Word::Waits) {
                 Some(waiting) => {
-                    let what = awaited(about.needs);
+                    let what = awaited(needs_of(about, f));
                     let waiting = fmt::count(waiting as f64);
                     format!("{what_is_sent}, {waiting} wait for a {what}")
                 }

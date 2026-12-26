@@ -219,6 +219,7 @@ impl<K: Key, C: Reusable> Pool<K, C> {
             open: self.open() as u64,
             waiting: self.waiting() as u64,
             at_file_limit: self.waiting() > 0 && self.0.is_full(),
+            has_streams: false,
         }
     }
 
@@ -1068,6 +1069,7 @@ mod tests {
                 open: 1,
                 waiting,
                 at_file_limit,
+                has_streams: false,
             };
             assert_eq!(pool.connection_use(), of(0, false));
             let mut waiting = Box::pin(pool.acquire(&"a"));

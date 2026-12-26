@@ -609,7 +609,7 @@ mod tests {
             Some(ConnectionUse {
                 open: 30,
                 waiting,
-                at_file_limit: false,
+                ..Default::default()
             })
         };
         let known = [20, 50, 0].map(|waiting| {

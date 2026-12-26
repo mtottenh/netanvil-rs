@@ -1080,6 +1080,7 @@ mod tests {
                     open: 5 - waiting,
                     waiting,
                     at_file_limit: waiting == 3,
+                    has_streams: false,
                 });
             }
             agents.heartbeat(&live);

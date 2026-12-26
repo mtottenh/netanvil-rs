@@ -487,7 +487,7 @@ fn requests_that_wait_are_counted_over_all_targets() {
         let expected = Some(ConnectionUse {
             open: 4,
             waiting: 1 + 3,
-            at_file_limit: false,
+            ..Default::default()
         });
         assert_eq!(executor.connection_use(), expected);
         executor.update_targets(&Targets::from(urls[..1].to_vec()));
@@ -498,12 +498,36 @@ fn requests_that_wait_are_counted_over_all_targets() {
     });
 }
 
-/// hyper lets requests wait for a stream, and does not say how many.
+/// hyper lets requests wait for a stream, and does not say how many. With a connection for
+/// each request, they wait for that.
 #[test]
 fn nobody_knows_how_many_wait_for_a_stream() {
-    let executor = http2(ConnectionPolicy::KeepAlive);
-    assert_eq!(executor.connection_use(), Some(ConnectionUse::default()));
     let server = hello_server(None);
-    block_on(async { assert_ok(&send(&executor, get(server.url("http"))).await) });
-    assert_eq!(executor.connection_use(), None);
+    let url = server.url("http");
+    block_on(async {
+        let executor = http2(ConnectionPolicy::KeepAlive);
+        assert_ok(&send(&executor, get(&url)).await);
+        let one = ConnectionUse {
+            open: 1,
+            has_streams: true,
+            ..Default::default()
+        };
+        assert_eq!(executor.connection_use(), Some(one));
+    });
+    let silent = raw_server(|_, stream| while read_request(&stream).is_some() {});
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            connection_policy: ConnectionPolicy::AlwaysNew,
+            http_version: HttpVersion::Http2c,
+            max_connections: 2,
+            ..Default::default()
+        });
+        let (spec, context) = (get(silent.url()), context());
+        let requests = (0..5).map(|_| executor.execute(&spec, &context));
+        let mut requests: FuturesUnordered<_> = requests.collect();
+        let is_early = compio::time::timeout(Duration::from_millis(100), requests.next()).await;
+        assert!(is_early.is_err());
+        let now = executor.connection_use().unwrap();
+        assert_eq!((now.open, now.waiting), (2, 3));
+    });
 }

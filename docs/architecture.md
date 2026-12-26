@@ -1822,8 +1822,9 @@ connections or the target is too slow for them.
 
 Some of it stays unknown:
 
-- With several targets, nobody knows for which of them the requests wait. So if some
-  connections are free, the view does not say how many would be enough.
+- With several targets, nobody knows for which of them the requests wait. One of them may
+  hang while the others are fast, so the view does not say how many connections would be
+  enough.
 - With one target, that follows from how many requests all connections take while none
   is free. A target can answer many at once and then none for a while, so the view waits
   until each connection was used five times on average.
@@ -1831,7 +1832,9 @@ Some of it stays unknown:
   wait, the view says how many were sent at most. The same is true for one that was
   given up while it waited for a socket.
 - With HTTP/2, the server says how many requests share a connection, and hyper does not
-  tell how many wait for that. This time is a part of that of the target.
+  tell how many wait for such a stream (`has_streams`). This time is a part of that of the
+  target. A wait for the connection itself is measured, which happens if each has a limited
+  number of requests.
 
 What helps depends on what a request occupies (`Needs`). That, whether the test waits
 for answers and whether requests are due at random times are in the description of the

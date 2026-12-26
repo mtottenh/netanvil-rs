@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use netanvil_proto::live::{Figures, Quantiles};
+use netanvil_proto::live::{Figures, Needs, Quantiles};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -13,7 +13,7 @@ use super::chart::{Bar, Chart};
 use super::parts::*;
 use super::Page;
 use crate::app::Item;
-use crate::findings::{awaited, capital, waits_for_connections};
+use crate::findings::{awaited, capital, needs_of, waits_for_connections};
 use crate::fmt;
 use crate::model::Place;
 
@@ -125,7 +125,7 @@ impl Page<'_> {
         let waiting = waiting.filter(|_| waits_for_connections(f));
         let waiting = waiting.map(|(waiting, all)| {
             let part = fmt::part(waiting as f64 / all as f64);
-            let what = awaited(self.app.model.about.needs);
+            let what = awaited(needs_of(&self.app.model.about, f));
             format!(
                 " {part} of those in flight wait for a {what}, and are not in these figures yet"
             )
@@ -190,11 +190,15 @@ impl Page<'_> {
         let body = split(area, 1).1;
         let delays = self.app.figures().and_then(|f| f.delays);
         let lines = [
-            ("for the timer".into(), delays.map(|d| d.timer), "░"),
-            ("for a busy worker".into(), delays.map(|d| d.worker), "░"),
-            ("for others in it".into(), delays.map(|d| d.tasks), "░"),
+            ("for the timer", delays.map(|d| d.timer), "░"),
+            ("for a busy worker", delays.map(|d| d.worker), "░"),
+            ("for others in it", delays.map(|d| d.tasks), "░"),
             (
-                format!("for a {}", awaited(self.app.model.about.needs)),
+                // Nobody knows how long they wait for a stream.
+                match self.app.model.about.needs {
+                    Needs::UdpSocket | Needs::DnsSocket => "for a socket",
+                    _ => "for a connection",
+                },
                 delays.and_then(|d| d.connection),
                 "▒",
             ),

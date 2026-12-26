@@ -76,6 +76,7 @@ const IN_USE: ConnectionUse = ConnectionUse {
     open: 2,
     waiting: 3,
     at_file_limit: false,
+    has_streams: false,
 };
 
 impl<F, Fut> RequestExecutor for FnExecutor<F>

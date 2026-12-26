@@ -419,14 +419,13 @@ impl RequestExecutor for HttpExecutor {
     }
 
     fn connection_use(&self) -> Option<ConnectionUse> {
-        // Requests can also wait for a stream of an HTTP/2 connection. hyper lets
-        // them do so, and does not say how many.
-        let is_h2 = self.origins.borrow().values().any(|o| o.is_h2());
-        (!is_h2).then(|| ConnectionUse {
+        Some(ConnectionUse {
             open: self.in_all.open.get() as u64,
             waiting: self.in_all.waiting.get() as u64,
             // There is only one limit.
             at_file_limit: false,
+            // hyper lets requests wait for one, and does not say how many.
+            has_streams: self.origins.borrow().values().any(|o| o.is_h2()),
         })
     }
 

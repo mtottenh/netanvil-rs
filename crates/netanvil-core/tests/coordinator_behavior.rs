@@ -582,6 +582,7 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
             open: count - 2,
             waiting: 2,
             at_file_limit: true,
+            has_streams: false,
         });
         fake.metrics_tx.send(report).unwrap();
     }

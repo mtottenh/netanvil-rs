@@ -102,9 +102,9 @@ says where you are.
 	Whether the target or *--max-connections* should change is for you to say. For UDP,
 	that option is *--udp-max-sockets*. The limit on open files can allow fewer than
 	such an option does, and then the view says that.
-	With HTTP/2, nobody knows how many requests wait, because the server says how many a
-	connection takes at a time. The time that they wait is then a part of that of the
-	target.
+	With HTTP/2, the server says how many requests a connection takes at a time. Nobody
+	knows how many wait for that, and it is a part of the time of the target. Only
+	waits for the connection itself are counted.
 
 *LOW*
 	Less than 99% of the rate that was asked for is sent, and none of the above says why.

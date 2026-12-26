@@ -540,6 +540,17 @@ fn some_waited<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) ->
     latest.any(|now| figures_of(now, place).is_some_and(|figures| figures.waiting > Some(0)))
 }
 
+/// What the requests of this test need. With HTTP/2 that is a stream. But the client only
+/// counts who waits for a connection, so if any do, it is for that.
+pub fn needs_of(about: &About, figures: &Figures) -> Needs {
+    let wait = figures.delays.and_then(|delays| delays.connection);
+    let any_waits = figures.waiting > Some(0) || wait > Some(0.5);
+    match about.needs {
+        Needs::Stream | Needs::Unknown if any_waits => Needs::Connection,
+        needs => needs,
+    }
+}
+
 /// What requests can wait for.
 pub fn awaited(needs: Needs) -> &'static str {
     match needs {
@@ -697,10 +708,18 @@ impl Seen<'_> {
         few && !is_other && given_up.per_sec > FAILING * done
     }
 
+    /// Requests waited for longer than for the target. With other errors in the client, that is
+    /// not certain, as those that gave up lead to the same signal.
+    fn has_waited_long(&self) -> bool {
+        self.client.contains(&ClientSignal::TooFewConnections)
+            && !self.client.contains(&ClientSignal::Errors)
+            && !self.many_gave_up()
+    }
+
     fn gives_up(&self) -> Option<Problem> {
         self.many_gave_up().then(|| {
             // Datagrams are also given up if they come near the limit of requests in flight.
-            let has_enough = match self.about.needs {
+            let has_enough = match self.needs() {
                 Needs::Nothing => true,
                 Needs::UdpSocket | Needs::DnsSocket => {
                     self.figures.waiting.is_some() && !self.some_waited
@@ -718,9 +737,13 @@ impl Seen<'_> {
         })
     }
 
+    fn needs(&self) -> Needs {
+        needs_of(self.about, self.figures)
+    }
+
     /// Of what requests can wait for.
     fn several(&self) -> &'static str {
-        match self.about.needs {
+        match self.needs() {
             Needs::Connection => "connections",
             Needs::UdpSocket | Needs::DnsSocket => "sockets",
             Needs::Stream => "streams",
@@ -735,7 +758,7 @@ impl Seen<'_> {
                          --max-connections says.";
             return ("", files.into());
         }
-        let (option, mut more) = match self.about.needs {
+        let (option, mut more) = match self.needs() {
             Needs::Connection => (" (--max-connections)", String::new()),
             Needs::UdpSocket => (" (--udp-max-sockets)", String::new()),
             Needs::DnsSocket => (
@@ -765,7 +788,10 @@ impl Seen<'_> {
     fn for_connections(&self) -> String {
         let several = self.several();
         let (option, more) = self.how_to_get_more();
+        // If one of several targets hangs, its connections are in use for as long as anybody
+        // waits, and that says nothing about the others.
         let known = self.usage.zip(self.figures.asked);
+        let known = known.filter(|_| !self.about.several_targets);
         let Some((usage, asked)) = known else {
             let only_one = match self.about.several_targets {
                 true => " A single one of the targets can be the reason.",
@@ -789,7 +815,7 @@ impl Seen<'_> {
             _ => format!("The rate needs a few more{option}, or a faster target.{more}"),
         };
         let in_use = match usage.connections {
-            1.0 => format!("The only {} is", awaited(self.about.needs)),
+            1.0 => format!("The only {} is", awaited(self.needs())),
             all => format!("All {} {several} are", fmt::count(all)),
         };
         let time = fmt::ms(Some(usage.time()));
@@ -803,11 +829,11 @@ impl Seen<'_> {
         if self.target.contains(&ServerSignal::NoResponses) || self.many_gave_up() {
             return None;
         }
-        let one = awaited(self.about.needs);
+        let one = awaited(self.needs());
         let mut text = if waits_for_connections(f) {
             let [waiting, all] = [f.waiting?, f.in_flight?].map(|n| fmt::count(n as f64));
             format!("{waiting} of {all} requests wait for a {one}")
-        } else if self.client.contains(&ClientSignal::TooFewConnections) {
+        } else if self.has_waited_long() {
             let wait = fmt::ms(f.delays.and_then(|delays| delays.connection));
             format!("requests waited {wait} ms for a {one}, longer than for the target")
         } else {
@@ -829,7 +855,7 @@ impl Seen<'_> {
             true => ("reads", "read", "read"),
             false => ("answers", "answer", "answered"),
         };
-        let (one, several) = (awaited(self.about.needs), self.several());
+        let (one, several) = (awaited(self.needs()), self.several());
         let (text, advice) = if self.target.contains(&ServerSignal::NoResponses) {
             (
                 format!("nothing is {answered} any more, {waiting} requests wait"),
@@ -878,7 +904,10 @@ impl Seen<'_> {
                 },
             )
         } else {
-            let part = fmt::part(self.answers_only?);
+            // What is not answered may still wait in the client, and an agent of another release
+            // does not say how many do.
+            let is_known = f.waiting.is_some() || !self.has_waited_long();
+            let part = fmt::part(self.answers_only.filter(|_| is_known)?);
             let much =
                 format!("More and more requests wait: the target gets more than it can {answer}");
             (
@@ -1699,6 +1728,14 @@ mod tests {
         assert_eq!(text, "SLOW p99 is 10,033 ms from the start");
         let expected = "requests wait for a connection, because";
         assert!(advice.contains(expected), "{advice}");
+        // With HTTP/2, what is counted is who waits for a connection.
+        let http2 = About {
+            needs: Needs::Stream,
+            ..Default::default()
+        };
+        let (text, advice) = told_of(&http2, figures(Some(1_900)), &[], &[]);
+        assert_eq!(text, "WAITS 1,900 of 2,000 requests wait for a connection");
+        assert!(advice.contains("(--max-connections)"), "{advice}");
         let falls_behind = |waiting| {
             let (about, figures) = (About::default(), figures(waiting));
             let seen = Seen {
@@ -1709,6 +1746,21 @@ mod tests {
         };
         assert!(falls_behind(Some(0)).ends_with("gets more than it can answer."));
         assert!(falls_behind(None).contains("too few connections, sockets or streams"));
+        // The same signal has two reasons, and one of them is not certain here.
+        let both = [few, ClientSignal::Errors];
+        let seen = |waiting, client: &[ClientSignal]| {
+            let figures = figures(waiting);
+            let seen = Seen {
+                client,
+                answers_only: Some(0.8),
+                ..seen(&connections, &figures)
+            };
+            (seen.waits().is_some(), seen.slow().is_some())
+        };
+        assert_eq!(seen(Some(0), &[few]), (true, true));
+        assert_eq!(seen(Some(0), &both), (false, true));
+        // It may only seem that the target answers too little.
+        assert_eq!(seen(None, &[few]), (true, false));
     }
 
     /// What is said about a test with these figures and nothing else, and what helps.
@@ -1802,10 +1854,8 @@ mod tests {
             "The target is slow or does not answer, or there are too few connections for the \
              rate (--max-connections)."
         );
-        let several = |about: &mut About, figures: &mut Figures| {
-            about.several_targets = true;
-            figures.busy_connections = None;
-        };
+        // Also if none is free, because one of them can hang.
+        let several = |about: &mut About, _: &mut Figures| about.several_targets = true;
         let (_, advice) = waits(Needs::Connection, several);
         assert!(
             advice.ends_with(" A single one of the targets can be the reason."),

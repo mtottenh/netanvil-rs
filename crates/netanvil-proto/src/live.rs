@@ -583,8 +583,10 @@ impl InFlight {
     }
 
     fn waiting(self) -> Option<u64> {
-        let waiting = self.connections?.waiting;
-        Some(waiting.min(self.requests))
+        let all = self.connections?;
+        // Otherwise it is at least so many.
+        let is_known = all.waiting > 0 || !all.has_streams;
+        is_known.then_some(all.waiting.min(self.requests))
     }
 
     /// The requests that are on their way to the target. One that waits for a connection is not
@@ -597,7 +599,9 @@ impl InFlight {
     /// one, those of one of them can be free while requests wait for another. A few can be
     /// between two requests.
     fn all_busy(self) -> Option<u64> {
-        let all = self.connections.filter(|all| all.waiting > 0)?.open;
+        let all = self.connections?;
+        // Several requests can share one that has streams.
+        let all = (all.waiting > 0 && !all.has_streams).then_some(all.open)?;
         (self.sent() as f64 >= 0.95 * all as f64).then_some(all)
     }
 
@@ -754,10 +758,7 @@ impl Figures {
                 timer: ms(saturation.timer_delay_mean_ns),
                 worker: ms(saturation.worker_delay_mean_ns),
                 tasks: ms(saturation.task_delay_mean_ns),
-                connection: now.and_then(InFlight::waiting).map(|_| {
-                    let mean = measured.counts.connection_wait_mean_ns();
-                    ms(mean.unwrap_or(0))
-                }),
+                connection: counts.connection_wait_mean_ns().map(ms),
                 longest: ms(saturation.scheduling_delay_max_ns),
             }),
             unanswered: per_sec(Waited::new(&measured.counts, 0).unanswered as f64),
@@ -807,9 +808,7 @@ impl Figures {
                 timer: mean_ms(window.timer_delay_sum_ns, requests),
                 worker: mean_ms(window.worker_delay_sum_ns, requests),
                 tasks: mean_ms(window.task_delay_sum_ns, requests),
-                connection: now
-                    .and_then(InFlight::waiting)
-                    .map(|_| mean_ms(counts.connection_wait_ns, requests)),
+                connection: Some(mean_ms(counts.connection_wait_ns, requests)),
                 longest: ms(window.longest_delay_ns),
             }),
             unanswered: per_sec(Waited::new(counts, 0).unanswered as f64),
@@ -1442,7 +1441,7 @@ mod tests {
             connections: connections.map(|(open, waiting)| ConnectionUse {
                 open,
                 waiting,
-                at_file_limit: false,
+                ..Default::default()
             }),
         }
     }
@@ -1579,7 +1578,7 @@ mod tests {
         assert_eq!((figures.asked, figures.sent), (Some(26.0), Some(26.0)));
         assert_eq!((figures.late, figures.response.p99), (Some(0.5), Some(7.0)));
         let delays = figures.delays.unwrap();
-        assert_eq!((delays.tasks, delays.connection), (2.0, None));
+        assert_eq!((delays.tasks, delays.connection), (2.0, Some(4.0)));
         let dropped = figures.failed(Kind::Dropped).unwrap();
         assert_eq!((dropped.per_sec, dropped.total), (2.0, 0));
         assert_eq!(figures.waiting, None);
@@ -1599,6 +1598,40 @@ mod tests {
             (silent.late, silent.sent, silent.done, silent.waiting),
             (None, None, Some(0.0), None)
         );
+    }
+
+    /// Nobody knows how many wait for a stream of HTTP/2, but each request says how long it has
+    /// waited for a connection.
+    #[test]
+    fn requests_over_http2_can_wait_for_a_connection_too() {
+        let use_of = |waiting| InFlight {
+            requests: 214,
+            connections: Some(ConnectionUse {
+                open: 10,
+                waiting,
+                has_streams: true,
+                ..Default::default()
+            }),
+        };
+        let counts = Counts {
+            requests: 100,
+            connection_wait_ns: 700_000_000,
+            ..Default::default()
+        };
+        let window = MetricsSummary {
+            total_requests: 100,
+            ..Default::default()
+        };
+        let known = |waiting| {
+            let both = [Some(use_of(100)), Some(use_of(waiting))];
+            let saturation = SaturationInfo::default();
+            let f = between(Needs::Stream, both, &window, &saturation, counts);
+            let wait = f.delays.unwrap().connection;
+            (f.sent, f.waiting, wait, f.busy_connections)
+        };
+        assert_eq!(known(204), (Some(0.0), Some(204), Some(7.0), None));
+        assert_eq!(known(150), (Some(25.0), Some(150), Some(7.0), None));
+        assert_eq!(known(0).1, None);
     }
 
     #[test]
@@ -1655,10 +1688,10 @@ mod tests {
         };
         assert_eq!(mostly_unanswered(1), Some(10));
         assert_eq!(mostly_unanswered(2), None);
-        // Nobody knows how many wait for a stream.
+        // An agent of another release does not say how many wait, only how long they have.
         let unknown = of(in_flight(10, None), None);
         assert_eq!(known(&unknown), (Some(142.0), None, None));
-        assert_eq!(unknown.delays.unwrap().connection, None);
+        assert_eq!(unknown.delays.unwrap().connection, Some(7.0));
 
         let whole = |parts: [&Figures; 2]| {
             let whole = Figures::sum(&parts, Quantiles::default(), Quantiles::default());
@@ -1677,7 +1710,9 @@ mod tests {
         assert_eq!(sum([&enough, &unknown]), (None, None));
         let mean = |parts| whole(parts).delays.unwrap().connection;
         assert_eq!(mean([&full, &enough]), Some(7.0));
-        assert_eq!(mean([&full, &unknown]), None);
+        let mut untold = full.clone();
+        untold.delays.as_mut().unwrap().connection = None;
+        assert_eq!(mean([&full, &untold]), None);
         // More connections help one of them as long as it has the files for them.
         let too_few = Figures {
             too_few_files: true,

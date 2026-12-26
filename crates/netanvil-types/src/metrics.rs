@@ -163,10 +163,15 @@ pub struct ConnectionUse {
     /// requests wait.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_file_limit: bool,
+    /// More requests may wait for a stream of an HTTP/2 connection, and nobody
+    /// knows how many.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_streams: bool,
 }
 
 impl std::ops::AddAssign for ConnectionUse {
     fn add_assign(&mut self, other: Self) {
+        self.has_streams |= other.has_streams;
         let has_room = |one: &Self| one.waiting > 0 && !one.at_file_limit;
         self.at_file_limit =
             (self.at_file_limit || other.at_file_limit) && !has_room(self) && !has_room(&other);
@@ -727,6 +732,7 @@ mod tests {
             open: 10,
             waiting,
             at_file_limit,
+            has_streams: false,
         };
         let sum = |all: [ConnectionUse; 3]| all.into_iter().sum::<ConnectionUse>();
         let whole = sum([of(3, true), of(0, false), of(4, true)]);

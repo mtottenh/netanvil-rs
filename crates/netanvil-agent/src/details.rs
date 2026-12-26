@@ -268,12 +268,11 @@ mod tests {
     use netanvil_proto::live::Role;
     use netanvil_proto::log::Level;
     use netanvil_serve::{Kind, Port};
-    use netanvil_types::{NodeId, ProtocolConfig, RateConfig, TestConfig};
+    use netanvil_types::{NodeId, RateConfig, TestConfig};
 
     /// A test with two workers. There are none of its threads in this process.
     struct Test {
         insight: Insight,
-        progress: Progress,
         onlooker: Onlooker,
         runtime: tokio::runtime::Runtime,
     }
@@ -291,7 +290,6 @@ mod tests {
             Self {
                 onlooker: insight.onlooker(recorder),
                 insight,
-                progress,
                 runtime: { runtime }.enable_all().build().unwrap(),
             }
         }

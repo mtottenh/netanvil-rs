@@ -375,7 +375,10 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
     if let Some(old) = old {
         writeln!(
             said,
-            "The key in {} is not needed any more.\n\n\
+            "The key in {} is not needed any more. Delete it, and all copies of it: the script of \
+             netanvil-rs 0.1.36 put ca.key into the same directory as the files for agents and \
+             leaders, so it can be on each of their machines. If somebody else could have read \
+             it there, make a new CA with 'netanvil-cli certs init --cluster' instead.\n\n\
              Agents go on with the certificates that they have from it. Leaders need new ones, \
              which say that they are for a leader: a client whose certificate does not say what \
              it is may do nothing.",

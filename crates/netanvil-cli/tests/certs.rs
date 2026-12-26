@@ -700,7 +700,8 @@ fn a_cluster_with_older_certificates_goes_on() {
     let user = User::new();
     old_certificates(&user, "old");
     let said = user.succeed("init --ca old --certs new");
-    assert!(said.contains("old is not needed any more"), "{said}");
+    let about_the_old_key = "The key in old is not needed any more. Delete it, and all copies";
+    assert!(said.contains(about_the_old_key), "{said}");
     let about_old_ones = "Leaders need new ones";
     assert!(said.contains(about_old_ones), "{said}");
     let said = user.succeed("init --cluster --certs other");

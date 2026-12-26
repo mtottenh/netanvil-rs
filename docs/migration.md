@@ -20,7 +20,10 @@ metrics. Without certificates, none of them starts any more. A `test` without
 - *A cluster with certificates of `scripts/gen-certs.sh`*: `netanvil-cli certs init --ca
   DIR` goes on with its CA. Agents keep their files, and leaders warn about them. Each
   leader needs a new certificate, which says that it is for a leader. The script is
-  gone.
+  gone. It put the key of the CA, `ca.key`, into the same directory as the files for agents
+  and leaders. *Delete it on every machine* to which that directory was copied: whoever has
+  it controls all agents and leaders that trust this CA. If somebody else could have read
+  it, do not go on with this CA, but make a new one as for a cluster without certificates.
 - *Tokens* of a program that was built from source in between are gone. Their options
   and variables are errors now, which say what to do.
 - *Whoever uses `leader-server`* logs in there with an SSH key, and gets a certificate for a

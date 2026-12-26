@@ -165,9 +165,10 @@ fn a_test_can_begin_with_a_pause() {
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
     let result = leader.get_result(&id).unwrap();
-    assert!(result.total_requests > 0);
-    for node in &result.nodes {
-        assert!(node.total_requests > 0, "{} sent nothing", node.node_id);
+    assert!(result.figures.totals.total_requests > 0);
+    for agent in result.agents.unwrap() {
+        let requests = agent.figures.totals.total_requests;
+        assert!(requests > 0, "{} sent nothing", agent.id);
     }
     assert!(!server.requests().is_empty());
 }
@@ -186,7 +187,8 @@ fn agents_with_a_tiny_share_take_part() {
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
     let result = leader.get_result(&id).unwrap();
-    assert_eq!((result.nodes.len(), result.total_requests), (2, 0));
+    assert_eq!(result.agents.unwrap().len(), 2);
+    assert_eq!(result.figures.totals.total_requests, 0);
 }
 
 #[test]
@@ -309,8 +311,12 @@ fn queued_tests_run_one_after_another() {
         let info = wait_for(&leader, id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = leader.get_result(id).unwrap();
-        assert!(result.abandoned_requests.unwrap() > 20, "{result:?}");
-        assert!(result.nodes.iter().all(|n| n.status == "completed"));
+        assert!(
+            result.figures.totals.abandoned_requests.unwrap() > 20,
+            "{result:?}"
+        );
+        let agents = result.agents.unwrap();
+        assert!(agents.iter().all(|agent| agent.status == "completed"));
     }
 }
 
@@ -391,7 +397,9 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
         let mut next = leader.enqueue_own(next).unwrap();
         let has_sent = |id| {
             let progress = leader.get_progress(id);
-            progress.is_some_and(|p| p.counts.requests + p.window.in_flight.unwrap_or(0) > 0)
+            progress.is_some_and(|p| {
+                p.totals.total_requests + p.window.map_or(0, |window| window.in_flight) > 0
+            })
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while !has_sent(&first) && Instant::now() < deadline {
@@ -420,10 +428,18 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
         assert!(proxy.lock().unwrap().broken >= 3);
         let result = leader.get_result(&first).unwrap();
         let status = if is_lost { "lost" } else { "completed" };
-        assert_eq!(result.nodes[0].status, status, "{:?}", info.error);
+        assert_eq!(
+            result.agents.as_ref().unwrap()[0].status,
+            status,
+            "{:?}",
+            info.error
+        );
         assert_eq!(info.error.is_some(), is_lost, "{:?}", info.error);
         if !is_lost {
-            assert!(result.abandoned_requests.unwrap() > 0, "{result:?}");
+            assert!(
+                result.figures.totals.abandoned_requests.unwrap() > 0,
+                "{result:?}"
+            );
         }
 
         assert_eq!(!unwanted().is_empty(), is_lost);
@@ -458,19 +474,33 @@ fn a_test_does_not_contain_requests_of_the_previous_one() {
     let busy = leader.enqueue_own(busy).unwrap();
     let calm = leader.enqueue_own(calm).unwrap();
     assert_eq!(wait_for(&leader, &busy).status, TestStatus::Completed);
-    assert!(leader.get_result(&busy).unwrap().total_requests > 1000);
+    assert!(
+        leader
+            .get_result(&busy)
+            .unwrap()
+            .figures
+            .totals
+            .total_requests
+            > 1000
+    );
     let mut looks = 0;
     while !leader.get_info(&calm).unwrap().status.is_final() {
         if let Some(progress) = leader.get_progress(&calm) {
             looks += 1;
-            let (total, rate) = (progress.counts.requests, progress.window.request_rate);
+            let total = progress.totals.total_requests;
+            let rate = progress
+                .window
+                .map_or(0.0, |window| window.request_rate_rps);
             assert!(total <= 25 && rate < 20.0, "{total} at {rate} rps");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(looks > 10, "{looks}");
     let result = leader.get_result(&calm).unwrap();
-    assert_eq!(result.total_requests, second.requests().len() as u64);
+    assert_eq!(
+        result.figures.totals.total_requests,
+        second.requests().len() as u64
+    );
 }
 
 #[test]
@@ -495,8 +525,9 @@ fn loading_a_plugin_does_not_take_time_from_the_test() {
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
     let result = leader.get_result(&id).unwrap();
-    assert!(result.total_requests > 100, "{}", result.total_requests);
-    assert!((2.9..4.0).contains(&result.duration_secs), "{result:?}");
+    assert!(result.figures.totals.total_requests > 100, "{result:?}");
+    let duration = result.figures.duration_secs.unwrap();
+    assert!((2.9..4.0).contains(&duration), "{result:?}");
 }
 
 /// Each agent has only a part of the rate, so its own next request is due later
@@ -520,12 +551,12 @@ fn a_few_requests_have_the_rate_that_was_asked_for() {
         let info = wait_for(&leader, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = leader.get_result(&id).unwrap();
-        assert_eq!(result.total_requests, 3);
+        assert_eq!(result.figures.totals.total_requests, 3);
         // Until a fourth one would have been due, or longer if the last one was
         // late. This is judged by what the target has seen.
         let times = server.times();
         let seen = (times[2] - times[0]).as_secs_f64();
-        let reported = result.duration_secs;
+        let reported = result.figures.duration_secs.unwrap();
         assert!(reported > 1.49, "{cores:?}: {result:?}");
         assert!(
             (reported - seen.max(1.5)).abs() < 0.2,
@@ -556,7 +587,10 @@ fn a_test_that_generates_nothing_has_failed_and_can_be_stopped_early() {
         let error = info.error.unwrap();
         assert!(error.contains("no request was sent"), "{error}");
         let result = leader.get_result(&id).unwrap();
-        assert!(result.generator_errors.unwrap() > 50, "{result:?}");
+        assert!(
+            result.figures.totals.generator_errors.unwrap() > 50,
+            "{result:?}"
+        );
     }
 }
 
@@ -586,7 +620,8 @@ fn a_cancelled_test_keeps_its_result() {
     let result = leader.get_result(&id).unwrap();
     // The second request ends the test at once: what the target has seen, but not
     // answered by then, is abandoned.
-    let (finished, abandoned) = (result.total_requests, result.abandoned_requests.unwrap());
+    let totals = &result.figures.totals;
+    let (finished, abandoned) = (totals.total_requests, totals.abandoned_requests.unwrap());
     assert!(
         finished <= sent && sent <= finished + abandoned,
         "{sent} sent, {finished} finished, {abandoned} abandoned"
@@ -673,7 +708,8 @@ fn a_restarted_leader_frees_the_agents_from_its_interrupted_test() {
     assert_eq!(after.get_info(&first).unwrap().status, TestStatus::Failed);
     let info = wait_for(&after, &second);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
-    assert!((45..=55).contains(&after.get_result(&second).unwrap().total_requests));
+    let totals = after.get_result(&second).unwrap().figures.totals;
+    assert!((45..=55).contains(&totals.total_requests));
 }
 
 /// The leader may have been restarted to forbid something.
@@ -774,10 +810,11 @@ fn the_leader_judges_the_result_of_all_agents() {
         let info = wait_for(&queue, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = queue.get_result(&id).unwrap();
+        let requests = result.figures.totals.total_requests;
         let verdict = result.verdict.unwrap();
         assert_eq!(verdict.passed, passed, "{verdict:?}");
         let actual = verdict.criteria[1].actual;
-        assert_eq!(actual, Some(result.total_requests as f64));
+        assert_eq!(actual, Some(requests as f64));
     }
 }
 
@@ -843,7 +880,12 @@ fn a_test_whose_start_cannot_be_stored_is_not_started() {
     // The others do not have to suffer from that.
     let info = wait_for(&leader, &second);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
-    let sent = leader.get_result(&second).unwrap().total_requests;
+    let sent = leader
+        .get_result(&second)
+        .unwrap()
+        .figures
+        .totals
+        .total_requests;
     assert_eq!(server.requests().len() as u64, sent);
 
     let after = open_queue(dir.path());
@@ -949,9 +991,10 @@ fn the_metrics_url_of_a_submitted_test_is_used() {
     let last_rate: f64 = leader
         .get_result(&id)
         .unwrap()
-        .nodes
+        .agents
+        .unwrap()
         .iter()
-        .map(|n| n.target_rps)
+        .map(|agent| agent.target_rps)
         .sum();
     assert!(last_rate < 90.0, "{last_rate}");
     assert_eq!(*polls.lock().unwrap(), 3);
@@ -962,6 +1005,13 @@ fn response_signals_and_throughput_reach_the_leader() {
     let _alone = alone();
     let (url, _) = metrics_server(90.0);
     let leader = start_leader(&[&start_agent(1), &start_agent(1)]);
+    let rate = serde_json::json!({
+        "type": "Adaptive",
+        "bounds": { "min_rps": 10.0, "max_rps": 100.0 },
+        "initial_rps": 50.0,
+        "constraints": [{ "type": "Threshold", "id": "load",
+                          "metric": { "name": "load" }, "threshold": 50.0 }],
+    });
     let test = TestConfig {
         targets: vec![url.clone()],
         response_signal_headers: vec![ResponseSignalConfig {
@@ -974,23 +1024,23 @@ fn response_signals_and_throughput_reach_the_leader() {
                 return {{ method = 'POST', url = '{url}', body = 'hello' }}
             end"
         )),
-        ..config(&recording::http(), RateConfig::Static { rps: 50.0 })
+        ..config(&recording::http(), serde_json::from_value(rate).unwrap())
     };
     let id = leader.enqueue_own(test).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let window = loop {
         assert!(Instant::now() < deadline);
         match leader.get_progress(&id) {
-            Some(progress) if progress.counts.requests > 0 => break progress.window,
+            // Only if the controller has seen the signal.
+            Some(progress) if progress.target_rps < 45.0 => break progress.window.unwrap(),
             _ => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    assert_eq!(window.external_signals, [("load".to_string(), 90.0)]);
-    assert!(window.throughput_recv_bps.unwrap() > 0.0);
-    assert!(window.throughput_send_bps.unwrap() > 0.0);
+    assert!(window.throughput_recv_mbps.unwrap() > 0.0);
+    assert!(window.throughput_send_mbps.unwrap() > 0.0);
     assert_eq!(leader.cancel_own(&id), CancelResult::Stopping);
     wait_for(&leader, &id);
-    let result = leader.get_result(&id).unwrap();
+    let result = leader.get_result(&id).unwrap().figures;
     assert!(result.throughput_recv_mbps.unwrap() > 0.0);
     assert!(result.service_time_p99_ms > Some(0.0));
     assert!(result.latency_p99_ms >= result.latency_p50_ms);
@@ -1042,7 +1092,8 @@ fn the_id_of_a_test_does_not_hide_that_somebody_else_uses_an_agent() {
         let id = queue.enqueue(submitted(&server), &operator()).unwrap();
         let info = wait_for(&queue, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
-        let mut warnings = queue.get_result(&id).unwrap().nodes.remove(0).warnings;
+        let mut agents = queue.get_result(&id).unwrap().agents.unwrap();
+        let mut warnings = agents.remove(0).figures.warnings;
         warnings.retain(|warning| warning.contains("last used"));
         warnings
     };
@@ -1087,9 +1138,9 @@ fn a_leader_notices_that_somebody_else_uses_its_certificate() {
         let id = queue.enqueue(submitted(&server), &operator()).unwrap();
         let info = wait_for(queue, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
-        let mut result = queue.get_result(&id).unwrap();
+        let mut agents = queue.get_result(&id).unwrap().agents.unwrap();
         // Others are about the limits of the machine.
-        let mut warnings = result.nodes.remove(0).warnings;
+        let mut warnings = agents.remove(0).figures.warnings;
         warnings.retain(|warning| warning.contains("last used"));
         (id, warnings)
     };

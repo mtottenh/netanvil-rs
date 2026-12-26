@@ -111,7 +111,7 @@ fn distributed_test_with_two_agents() {
     let result = run(vec![agent1, agent2], config);
 
     // Verify results
-    let total = result.counts.requests;
+    let total = result.tally.counts.requests;
     let duration_secs = result.duration.as_secs_f64();
 
     eprintln!("Distributed test: {total} requests in {duration_secs:.1}s");
@@ -119,8 +119,8 @@ fn distributed_test_with_two_agents() {
         let (id, m) = (&node.id, &node.result);
         eprintln!(
             "  {id}: {} requests, {:.1} RPS",
-            m.counts.requests,
-            m.counts.requests as f64 / m.duration_secs
+            m.tally.counts.requests,
+            m.tally.counts.requests as f64 / m.duration_secs
         );
     }
 
@@ -141,9 +141,9 @@ fn distributed_test_with_two_agents() {
     for node in &result.nodes {
         let (id, m) = (&node.id, &node.result);
         assert!(
-            m.counts.requests > 50,
+            m.tally.counts.requests > 50,
             "node {id} should have contributed requests, got {}",
-            m.counts.requests
+            m.tally.counts.requests
         );
     }
 
@@ -176,7 +176,7 @@ fn distributed_stop_terminates_all_agents() {
         .expect("the run did not end");
 
     // 100 requests a second for 8 seconds: one that went on would send more.
-    let requests = result.counts.requests;
+    let requests = result.tally.counts.requests;
     assert!((101..=802).contains(&requests), "{requests} requests");
 
     let client = new_client();
@@ -214,23 +214,23 @@ fn distributed_dns_test_with_two_agents() {
 
     eprintln!(
         "Distributed DNS test: {} requests in {:.1}s",
-        result.counts.requests,
+        result.tally.counts.requests,
         result.duration.as_secs_f64()
     );
     for node in &result.nodes {
         let (id, m) = (&node.id, &node.result);
         eprintln!(
             "  {id}: {} requests, {:.1} RPS",
-            m.counts.requests,
-            m.counts.requests as f64 / m.duration_secs
+            m.tally.counts.requests,
+            m.tally.counts.requests as f64 / m.duration_secs
         );
     }
 
     // Should have generated a reasonable number of DNS queries
     assert!(
-        result.counts.requests > 200,
+        result.tally.counts.requests > 200,
         "expected >200 DNS requests across 2 agents, got {}",
-        result.counts.requests
+        result.tally.counts.requests
     );
 
     // Both agents should have contributed
@@ -244,9 +244,9 @@ fn distributed_dns_test_with_two_agents() {
     for node in &result.nodes {
         let (id, m) = (&node.id, &node.result);
         assert!(
-            m.counts.requests > 30,
+            m.tally.counts.requests > 30,
             "node {id} should have contributed DNS requests, got {}",
-            m.counts.requests
+            m.tally.counts.requests
         );
     }
 }

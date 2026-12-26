@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
-    BoundsConfig, ControllerInfo, ControllerType, CooldownPolicyConfig, MetricsSummary,
-    RateChangeLimitsConfig, RateController, RateDecision, WarmupConfig, POLICY_TICK,
+    BoundsConfig, ControllerInfo, ControllerMetric, ControllerType, CooldownPolicyConfig,
+    MetricsSummary, RateChangeLimitsConfig, RateController, RateDecision, WarmupConfig,
+    POLICY_TICK,
 };
 use serde_json::json;
 
@@ -882,23 +883,44 @@ impl RateController for Arbiter {
         self.binding.map(|slot| self.label(slot))
     }
 
-    fn controller_state(&self) -> Vec<(&'static str, f64)> {
-        let now = self.clock.now();
-        let remaining = self.cooldown_remaining(now);
+    fn controller_state(&self) -> Vec<ControllerMetric> {
+        let remaining = self.cooldown_remaining(self.clock.now());
+        let metric = |name, help, value| ControllerMetric { name, help, value };
         let mut state = vec![
-            ("netanvil_arbiter_ceiling", self.ceiling.ceiling()),
-            (
+            metric(
+                "netanvil_arbiter_ceiling_requests_per_second",
+                "Highest rate that the controller may choose at the moment.",
+                self.ceiling.ceiling(),
+            ),
+            metric(
                 "netanvil_arbiter_in_cooldown",
+                "Whether the rate may not rise yet after it was lowered (0 or 1).",
                 if remaining > 0.0 { 1.0 } else { 0.0 },
             ),
-            ("netanvil_arbiter_cooldown_remaining_seconds", remaining),
-            ("netanvil_arbiter_backoff_count", self.backoff_count as f64),
+            metric(
+                "netanvil_arbiter_cooldown_remaining_seconds",
+                "How long the rate may not rise yet.",
+                remaining,
+            ),
+            metric(
+                "netanvil_arbiter_backoffs_total",
+                "How often the controller has lowered the rate because of a limit.",
+                self.backoff_count as f64,
+            ),
         ];
         if let Some(floor) = self.known_good.floor() {
-            state.push(("netanvil_arbiter_floor", floor));
+            state.push(metric(
+                "netanvil_arbiter_floor_requests_per_second",
+                "Rate that has proved good. A single cut does not go below it.",
+                floor,
+            ));
         }
         if let Some(rate) = self.growth.failure_rate() {
-            state.push(("netanvil_arbiter_failure_rate", rate));
+            state.push(metric(
+                "netanvil_arbiter_failure_rate_requests_per_second",
+                "Rate at which a limit was exceeded last.",
+                rate,
+            ));
         }
         state
     }

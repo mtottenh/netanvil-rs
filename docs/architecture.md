@@ -2307,9 +2307,11 @@ they are for, and the help is built from them.
 outcome or a counter needs a decision, the code takes its type apart without `..`, or
 matches it without `_`, so it does not compile until there is one. For a field of
 `TestConfig`, `prepare_on` in the runner asks which part of the program acts on it, and for
-an option of a protocol, `assemble_for_protocol` does. A list of all variants of an enum,
-for example of the metrics that `--require` knows, comes from the enum itself (`kinds!` in
-`netanvil_types`), and tests compare it with the manual pages.
+an option of a protocol, `assemble_for_protocol` does. `TestConfig::validate` asks what is
+allowed. For a field of the result, the report for people and the metrics for Prometheus
+ask whether they show it. A list of all variants of an enum, for example of the metrics that
+`--require` knows, comes from the enum itself (`kinds!` in `netanvil_types`), and tests
+compare it with the manual pages.
 
 **Options without effect are errors.** An option that does not apply to the
 protocol, the rate mode or the connection policy of the test is refused, since

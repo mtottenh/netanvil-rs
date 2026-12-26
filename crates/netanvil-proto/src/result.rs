@@ -654,6 +654,7 @@ fn rate_achievement(parts: &[Part]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn near(actual: Option<f64>, expected: f64) {
         assert!(
@@ -836,11 +837,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_kind_of_failure_has_its_own_count() {
+        let counts = Counts {
+            requests: 100,
+            // 5 more than all that is known.
+            errors: 15,
+            rejected: 1,
+            not_connected: 2,
+            timeouts: 3,
+            client_errors: 4,
+            generator_errors: 6,
+            ..Default::default()
+        };
+        let tally = Tally {
+            counts,
+            ..Default::default()
+        };
+        let totals = Figures::new(1.0, &tally).totals;
+        for (kind, count) in [
+            (FailureKind::Rejected, 1),
+            (FailureKind::NotConnected, 2),
+            (FailureKind::TimedOut, 3),
+            (FailureKind::ClientError, 4),
+            (FailureKind::Broken, 5),
+            (FailureKind::GeneratorError, 6),
+        ] {
+            assert_eq!(totals.failed(kind), Some(count), "{kind:?}");
+            assert_eq!(kind.count(&counts), count, "{kind:?}");
+        }
+    }
+
+    /// The paths of the fields in `schema` that `sample` does not show: those that are
+    /// left out, and structures of which there is no example.
+    fn not_shown(schemas: &Value, schema: &Value, sample: &Value, path: &str) -> Vec<String> {
+        if let Some(name) = schema["$ref"].as_str() {
+            let name = name.rsplit('/').next().unwrap();
+            let schema = &schemas[name];
+            assert!(schema.is_object(), "{name} is not known");
+            return not_shown(schemas, schema, sample, path);
+        }
+        let mut found = Vec::new();
+        // A flattened structure is one of `allOf`, and one that can be `null` of `oneOf`.
+        for parts in ["allOf", "oneOf"] {
+            for part in schema[parts].as_array().into_iter().flatten() {
+                found.extend(not_shown(schemas, part, sample, path));
+            }
+        }
+        for (name, schema) in schema["properties"].as_object().into_iter().flatten() {
+            let path = format!("{path}.{name}");
+            match sample.get(name) {
+                Some(sample) => found.extend(not_shown(schemas, schema, sample, &path)),
+                None => found.push(path),
+            }
+        }
+        if schema["items"].is_object() {
+            let first = sample.get(0).unwrap_or(&Value::Null);
+            found.extend(not_shown(
+                schemas,
+                &schema["items"],
+                first,
+                &format!("{path}[]"),
+            ));
+        }
+        found
+    }
+
     /// Everything that can be in a result and in the live view, as a guard against changes
-    /// that nobody intends. After others, delete the file and run this test, and see to
-    /// [`FORMAT_VERSION`] and `docs/migration.md`.
+    /// that nobody intends. After others, delete the file and run this test.
     #[test]
     fn the_form_is_known() {
+        const ELSEWHERE: &str = "\
+            If this is what you want, delete form.json and run this test again. A field also \
+            belongs, or is said not to belong, in: the report for people (report.rs in \
+            netanvil-cli), the metrics (prometheus.rs), the live view that the dashboard \
+            shows (watch.rs), and man/netanvil-cli.1.scd if its name does not say \
+            everything. If one was removed or renamed, or means something else, raise \
+            FORMAT_VERSION and add it to docs/migration.md.";
         use crate::live::{AgentWindow, LiveAgent, LiveView, Window};
         use netanvil_types::{HeaderValues, Judgement, MetricsSummary};
         let mut tally = Tally {
@@ -907,6 +980,9 @@ mod tests {
         };
         let mut document = ResultDocument::of_agents(2.0, &result.tally, vec![agent]);
         document.error = Some("1 of 1 agents failed".into());
+        // No result has these together with agents and a verdict.
+        document.figures.warnings = vec!["few ports".into()];
+        document.notes = vec!["somebody held the rate".into()];
         document.verdict = Some(Verdict {
             passed: false,
             criteria: vec![Judgement {
@@ -952,16 +1028,33 @@ mod tests {
             "no result": NoResult::new("the target is missing"),
             "live view": live,
         });
+
+        #[derive(utoipa::OpenApi)]
+        #[openapi(components(schemas(ResultDocument, NoResult, LiveView)))]
+        struct Documents;
+        let api = <Documents as utoipa::OpenApi>::openapi();
+        let schemas = &serde_json::to_value(api).unwrap()["components"]["schemas"];
+        for (name, schema) in [
+            ("result", "ResultDocument"),
+            ("no result", "NoResult"),
+            ("live view", "LiveView"),
+        ] {
+            let missing = not_shown(schemas, &schemas[schema], &all[name], name);
+            assert!(
+                missing.is_empty(),
+                "the example above lacks {missing:?}: give them a value there. {ELSEWHERE}"
+            );
+        }
+
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/form.json");
         if !std::path::Path::new(path).exists() {
             let text = serde_json::to_string_pretty(&all).unwrap() + "\n";
             std::fs::write(path, text).unwrap();
             panic!("{path} is new");
         }
-        let known: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let known: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         for (name, expected) in known.as_object().unwrap() {
-            assert_eq!(&all[name], expected, "{name}");
+            assert_eq!(&all[name], expected, "{name} has another form. {ELSEWHERE}");
         }
     }
 }

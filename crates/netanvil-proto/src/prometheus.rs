@@ -6,9 +6,10 @@
 
 use std::fmt::{Display, Write};
 
-use netanvil_types::{FailureKind, SaturationAssessment};
+use netanvil_types::{FailureKind, FastOpenCounts, SaturationAssessment};
 
 use crate::live::{LiveAgent, LiveView, Window};
+use crate::result::{Packets, SaturationSection, Totals};
 
 /// The type of the answer over HTTP.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -93,22 +94,47 @@ type Labels<'l> = &'l [(&'l str, &'l str)];
 
 impl Writer<'_> {
     fn totals(&mut self, view: &LiveView) {
-        let t = &view.totals;
+        // Without `..`, so that a new number is exported, or is said not to be.
+        let &Totals {
+            total_requests,
+            total_errors,
+            error_ratio,
+            generator_errors,
+            in_flight_drops,
+            backpressure_drops,
+            abandoned_requests,
+            unanswered,
+            bytes_sent,
+            bytes_received,
+            packets,
+            tcp_fast_open,
+            md5_mismatches,
+            event_log_drops,
+
+            // Below, by the name of their kind.
+            rejected: _,
+            not_connected: _,
+            timeouts: _,
+            broken: _,
+            client_errors: _,
+            // They are text.
+            first_errors: _,
+        } = &view.totals;
         self.counter(
             "requests_total",
             "Requests with an outcome.",
-            Some(t.total_requests),
+            Some(total_requests),
         );
         self.counter(
             "errors_total",
             "Requests that did not succeed.",
-            Some(t.total_errors),
+            Some(total_errors),
         );
         let failures = FailureKind::of_errors().map(|kind| ([("outcome", kind.name())], kind));
         let failures: Vec<_> = failures.collect();
         let failures = failures
             .iter()
-            .map(|(label, kind)| (&label[..], t.failed(*kind)));
+            .map(|(label, kind)| (&label[..], view.totals.failed(*kind)));
         self.family(
             "netanvil_failures_total",
             "counter",
@@ -119,84 +145,95 @@ impl Writer<'_> {
             (
                 "generator_errors_total",
                 "Requests never sent because they could not be generated.",
-                t.generator_errors,
+                generator_errors,
             ),
             (
                 "in_flight_drops_total",
                 "Requests not sent because too many others were outstanding.",
-                t.in_flight_drops,
+                in_flight_drops,
             ),
             (
                 "backpressure_drops_total",
                 "Requests not sent because a worker was behind.",
-                t.backpressure_drops,
+                backpressure_drops,
             ),
             (
                 "abandoned_requests_total",
                 "Requests without an outcome at the end of the test.",
-                t.abandoned_requests,
+                abandoned_requests,
             ),
             (
                 "unanswered_requests_total",
                 "Requests that waited in vain. The latencies do not include them.",
-                t.unanswered,
+                unanswered,
             ),
-            (
-                "sent_bytes_total",
-                "Bytes sent to the targets.",
-                t.bytes_sent,
-            ),
+            ("sent_bytes_total", "Bytes sent to the targets.", bytes_sent),
             (
                 "received_bytes_total",
                 "Bytes received from the targets.",
-                t.bytes_received,
+                bytes_received,
             ),
             (
                 "md5_mismatches_total",
                 "Responses whose body did not have the MD5 that they claimed.",
-                t.md5_mismatches,
+                md5_mismatches,
             ),
             (
                 "event_log_drops_total",
                 "Requests that are missing in the event log.",
-                t.event_log_drops,
+                event_log_drops,
             ),
         ] {
             self.counter(name, help, count);
         }
-        if let Some(packets) = &t.packets {
+        if let Some(packets) = packets {
+            let Packets {
+                sent,
+                received,
+                lost,
+                given_up,
+                surplus,
+                // Follows from the others.
+                loss_ratio: _,
+            } = packets;
             for (name, help, count) in [
-                ("packets_sent_total", "Datagrams sent.", packets.sent),
+                ("packets_sent_total", "Datagrams sent.", sent),
                 (
                     "packets_received_total",
                     "Datagrams that were answered.",
-                    packets.received,
+                    received,
                 ),
                 (
                     "packets_lost_total",
                     "Datagrams that were not answered in time.",
-                    packets.lost,
+                    lost,
                 ),
                 (
                     "packets_given_up_total",
                     "Datagrams that the client stopped waiting for before they counted as lost.",
-                    packets.given_up,
+                    given_up,
                 ),
                 (
                     "packets_surplus_total",
                     "Replies more than there were requests, a sign that others may hide lost ones.",
-                    packets.surplus,
+                    surplus,
                 ),
             ] {
                 self.counter(name, help, Some(count));
             }
         }
-        if let Some(fast_open) = &t.tcp_fast_open {
+        if let Some(fast_open) = tcp_fast_open {
+            let FastOpenCounts {
+                accepted,
+                no_cookie,
+                ignored,
+                lost,
+            } = fast_open;
             let outcomes = [
-                ("accepted", fast_open.accepted),
-                ("no_cookie", fast_open.no_cookie),
-                ("ignored", fast_open.ignored),
-                ("lost", fast_open.lost),
+                ("accepted", accepted),
+                ("no_cookie", no_cookie),
+                ("ignored", ignored),
+                ("lost", lost),
             ];
             let outcomes = outcomes.map(|(outcome, count)| ([("outcome", outcome)], count));
             let samples = outcomes.iter();
@@ -210,7 +247,7 @@ impl Writer<'_> {
         self.gauge(
             "error_ratio",
             "Part of the requests that failed since the start (0-1).",
-            t.error_ratio,
+            error_ratio,
         );
         self.gauge(
             "elapsed_seconds",
@@ -246,24 +283,39 @@ impl Writer<'_> {
             Some(view.target_rps),
         );
         let Some(window) = window else { return };
+        let &Window {
+            latency_p50_ms,
+            latency_p90_ms,
+            latency_p99_ms,
+            service_time_p50_ms,
+            service_time_p90_ms,
+            service_time_p99_ms,
+            in_flight,
+            ref saturation,
+
+            // Above.
+            request_rate_rps: _,
+            // Prometheus works them out for any time, from the counters.
+            error_ratio: _,
+            throughput_send_mbps: _,
+            throughput_recv_mbps: _,
+            // Not exported.
+            in_flight_limit: _,
+        } = window;
         let secs = |ms: Option<f64>| ms.map(|ms| ms / 1e3);
         for (name, help, [p50, p90, p99]) in [
             (
                 "netanvil_window_latency_seconds",
                 "Latency of the successful requests of the latest window.",
-                [
-                    window.latency_p50_ms,
-                    window.latency_p90_ms,
-                    window.latency_p99_ms,
-                ],
+                [latency_p50_ms, latency_p90_ms, latency_p99_ms],
             ),
             (
                 "netanvil_window_service_time_seconds",
                 "The same without the delay inside the client.",
                 [
-                    window.service_time_p50_ms,
-                    window.service_time_p90_ms,
-                    window.service_time_p99_ms,
+                    service_time_p50_ms,
+                    service_time_p90_ms,
+                    service_time_p99_ms,
                 ],
             ),
         ] {
@@ -277,11 +329,43 @@ impl Writer<'_> {
         self.gauge(
             "in_flight_requests",
             "Requests that are outstanding.",
-            Some(window.in_flight),
+            Some(in_flight),
         );
 
-        let s = &window.saturation;
-        let is = |what: fn(SaturationAssessment) -> bool| s.assessment.map(what).map(u8::from);
+        let &SaturationSection {
+            assessment,
+            workers_behind,
+            timer_delay_mean_ms,
+            timer_delay_max_ms,
+            worker_delay_mean_ms,
+            worker_delay_max_ms,
+            task_delay_mean_ms,
+            task_delay_max_ms,
+            scheduling_delay_mean_ms,
+            scheduling_delay_max_ms,
+            connection_wait_mean_ms,
+            connection_wait_max_ms,
+            connection_wait_ratio,
+            service_time_usual_ms,
+            service_time_mean_ms,
+            handout_lead_mean_ms,
+            spin_ratio,
+            rate_achievement_ratio,
+            cpu_affinity_ratio,
+            tcp_rtt_mean_ms,
+            tcp_rtt_max_ms,
+            tcp_retransmit_ratio,
+
+            // The reasons for the assessment. Those that matter have numbers here.
+            client_signals: _,
+            server_signals: _,
+            only_some_workers_behind: _,
+            worst_workers: _,
+            // Not exported. The drops are, in `totals`.
+            backpressure_ratio: _,
+            delayed_request_ratio: _,
+        } = saturation;
+        let is = |what: fn(SaturationAssessment) -> bool| assessment.map(what).map(u8::from);
         self.gauge(
             "client_saturated",
             "Whether the client is the bottleneck (0 or 1).",
@@ -295,113 +379,113 @@ impl Writer<'_> {
         self.gauge(
             "too_few_connections",
             "Whether requests waited for connections, or gave up, because of too few connections or a slow target (0 or 1).",
-            s.assessment.map(|_| u8::from(s.has_too_few_connections())),
+            assessment.map(|_| u8::from(saturation.has_too_few_connections())),
         );
         self.gauge(
             "workers_behind",
             "Workers that dropped much more of their requests than the others.",
-            s.workers_behind,
+            workers_behind,
         );
         for (name, help, value) in [
             (
                 "timer_delay_mean_seconds",
                 "Mean time that requests were handed out after they were due.",
-                secs(s.timer_delay_mean_ms),
+                secs(timer_delay_mean_ms),
             ),
             (
                 "timer_delay_max_seconds",
                 "Longest time that a request was handed out after it was due.",
-                secs(s.timer_delay_max_ms),
+                secs(timer_delay_max_ms),
             ),
             (
                 "worker_delay_mean_seconds",
                 "Mean time that requests, due and handed out, waited for their worker.",
-                secs(s.worker_delay_mean_ms),
+                secs(worker_delay_mean_ms),
             ),
             (
                 "worker_delay_max_seconds",
                 "Longest time that a request, due and handed out, waited for its worker.",
-                secs(s.worker_delay_max_ms),
+                secs(worker_delay_max_ms),
             ),
             (
                 "task_delay_mean_seconds",
                 "Mean time from when the worker took a request until its task ran.",
-                secs(s.task_delay_mean_ms),
+                secs(task_delay_mean_ms),
             ),
             (
                 "task_delay_max_seconds",
                 "Longest time from when the worker took a request until its task ran.",
-                secs(s.task_delay_max_ms),
+                secs(task_delay_max_ms),
             ),
             (
                 "scheduling_delay_mean_seconds",
                 "Mean time that requests started after they were due.",
-                secs(s.scheduling_delay_mean_ms),
+                secs(scheduling_delay_mean_ms),
             ),
             (
                 "scheduling_delay_max_seconds",
                 "Longest time that a request started after it was due.",
-                secs(s.scheduling_delay_max_ms),
+                secs(scheduling_delay_max_ms),
             ),
             (
                 "connection_wait_mean_seconds",
                 "Mean time that requests waited for a connection.",
-                secs(s.connection_wait_mean_ms),
+                secs(connection_wait_mean_ms),
             ),
             (
                 "connection_wait_max_seconds",
                 "Longest time that a request waited for a connection.",
-                secs(s.connection_wait_max_ms),
+                secs(connection_wait_max_ms),
             ),
             (
                 "connection_wait_ratio",
                 "Part of the requests that waited longer for a connection than the target then took (0-1).",
-                s.connection_wait_ratio,
+                connection_wait_ratio,
             ),
             (
                 "service_time_usual_seconds",
                 "Lowest median service time of any 100 successive requests since the start.",
-                secs(s.service_time_usual_ms),
+                secs(service_time_usual_ms),
             ),
             (
                 "service_time_mean_seconds",
                 "Mean service time. If it is much higher than the usual one, look for pauses of the target.",
-                secs(s.service_time_mean_ms),
+                secs(service_time_mean_ms),
             ),
             (
                 "handout_lead_mean_seconds",
                 "Mean time that requests were handed out before they were due: a reserve, not a delay.",
-                secs(s.handout_lead_mean_ms),
+                secs(handout_lead_mean_ms),
             ),
             (
                 "spin_ratio",
                 "Part of the workers' time spent polling for a due time (0-1): spare time, not load.",
-                s.spin_ratio,
+                spin_ratio,
             ),
             (
                 "rate_achievement_ratio",
                 "Completed requests relative to those that were due (1 = all, even if late).",
-                s.rate_achievement_ratio,
+                rate_achievement_ratio,
             ),
             (
                 "cpu_affinity_ratio",
                 "Part of the sampled reads that arrived on the CPU of their worker (0-1).",
-                s.cpu_affinity_ratio,
+                cpu_affinity_ratio,
             ),
             (
                 "tcp_rtt_mean_seconds",
                 "Mean sampled round-trip time of TCP.",
-                secs(s.tcp_rtt_mean_ms),
+                secs(tcp_rtt_mean_ms),
             ),
             (
                 "tcp_rtt_max_seconds",
                 "Longest sampled round-trip time of TCP.",
-                secs(s.tcp_rtt_max_ms),
+                secs(tcp_rtt_max_ms),
             ),
             (
                 "tcp_retransmit_ratio",
                 "Retransmissions relative to all segments, on sampled connections (0-1).",
-                s.tcp_retransmit_ratio,
+                tcp_retransmit_ratio,
             ),
         ] {
             self.gauge(name, help, value);

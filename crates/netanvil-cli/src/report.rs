@@ -27,7 +27,7 @@ impl fmt::Display for Report<'_> {
         writeln!(f, "  Duration:        {duration:>10.2?}")?;
         writeln!(f, "  Total requests:  {:>10}", t.total_requests)?;
         writeln!(f, "  Total errors:    {:>10}", t.total_errors)?;
-        for kind in FailureKind::OF_ERRORS {
+        for kind in FailureKind::of_errors() {
             if let Some(count) = some(t.failed(kind)) {
                 writeln!(f, "    {count:>23}  {}", kind.describe())?;
                 self.first_error(f, kind)?;

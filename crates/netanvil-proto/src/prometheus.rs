@@ -104,7 +104,8 @@ impl Writer<'_> {
             "Requests that did not succeed.",
             Some(t.total_errors),
         );
-        let failures = FailureKind::OF_ERRORS.map(|kind| ([("outcome", kind.name())], kind));
+        let failures = FailureKind::of_errors().map(|kind| ([("outcome", kind.name())], kind));
+        let failures: Vec<_> = failures.collect();
         let failures = failures
             .iter()
             .map(|(label, kind)| (&label[..], t.failed(*kind)));

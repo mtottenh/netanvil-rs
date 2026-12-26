@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{NetAnvilError, Result};
 use crate::target::quoted;
 
-/// An enum that knows its variants.
+/// An enum that knows its variants, so that no list of them can lack one: `ALL`.
+#[macro_export]
 macro_rules! kinds {
     ($(#[$attribute:meta])* pub enum $name:ident {
         $($(#[$about:meta])* $variant:ident,)*
@@ -22,6 +23,7 @@ macro_rules! kinds {
         pub enum $name { $($(#[$about])* $variant,)* }
 
         impl $name {
+            /// In the order in which they are declared.
             pub const ALL: &'static [Self] = &[$(Self::$variant),*];
         }
     };

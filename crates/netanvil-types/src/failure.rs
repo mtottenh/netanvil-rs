@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::counts::Counts;
+use crate::kinds;
 use crate::request::Outcome;
 use crate::text::printable;
 
@@ -12,35 +13,34 @@ use crate::text::printable;
 /// after it can quote what was sent, so not everybody who watches a test may read it.
 pub const REQUEST_FAILED: &str = "a request failed: ";
 
-/// The kinds of errors that are counted, with the names that results and metrics give
-/// them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub enum FailureKind {
-    /// The target answered with an error.
-    Rejected,
-    /// There was no connection to the target.
-    NotConnected,
-    /// There was no answer in time.
-    TimedOut,
-    /// The exchange with the target failed.
-    Broken,
-    /// The load generator could not issue the request, or not wait for the answer.
-    ClientError,
-    /// The request could not be generated. It is not one of the errors.
-    GeneratorError,
+kinds! {
+    /// The kinds of errors that are counted, with the names that results and metrics give
+    /// them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    pub enum FailureKind {
+        /// The target answered with an error.
+        Rejected,
+        /// There was no connection to the target.
+        NotConnected,
+        /// There was no answer in time.
+        TimedOut,
+        /// The exchange with the target failed.
+        Broken,
+        /// The load generator could not issue the request, or not wait for the answer.
+        ClientError,
+        /// The request could not be generated. It is not one of the errors.
+        GeneratorError,
+    }
 }
 
 impl FailureKind {
     /// Those that make up all errors.
-    pub const OF_ERRORS: [Self; 5] = [
-        Self::Rejected,
-        Self::NotConnected,
-        Self::TimedOut,
-        Self::Broken,
-        Self::ClientError,
-    ];
+    pub fn of_errors() -> impl Iterator<Item = Self> {
+        let all = Self::ALL.iter().copied();
+        all.filter(|kind| *kind != Self::GeneratorError)
+    }
 
     /// `None` for a request that did not fail.
     pub fn of(outcome: Outcome) -> Option<Self> {
@@ -194,34 +194,22 @@ mod tests {
     #[test]
     fn every_error_is_of_exactly_one_kind() {
         let mut counts = Counts::default();
-        for (n, outcome) in [
-            Outcome::Success,
-            Outcome::Rejected,
-            Outcome::NotConnected,
-            Outcome::TimedOut,
-            Outcome::Broken,
-            Outcome::GaveUp,
-            Outcome::NotIssued,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (n, &outcome) in Outcome::ALL.iter().enumerate() {
             (0..1 << n).for_each(|_| counts.add_outcome(outcome));
             let kind = FailureKind::of(outcome);
             assert_eq!(kind.is_none(), outcome == Outcome::Success);
             assert!(kind.is_none_or(|kind| kind.count(&counts) >= 1 << n));
         }
-        let kinds = FailureKind::OF_ERRORS.map(|kind| kind.count(&counts));
+        let kinds: Vec<_> = FailureKind::of_errors()
+            .map(|kind| kind.count(&counts))
+            .collect();
         assert_eq!(kinds, [2, 4, 8, 16, 32 + 64]);
         assert_eq!(kinds.iter().sum::<u64>(), counts.errors);
     }
 
     #[test]
     fn the_names_are_those_of_the_json() {
-        for kind in FailureKind::OF_ERRORS
-            .into_iter()
-            .chain([FailureKind::GeneratorError])
-        {
+        for kind in FailureKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.name());
         }
     }

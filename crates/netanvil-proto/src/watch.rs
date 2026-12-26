@@ -139,9 +139,9 @@ impl Needs {
             },
             ProtocolConfig::Tcp(_) | ProtocolConfig::Redis(_) => Self::Connection,
             // Without a reply, or with a number in it, one socket is enough for all.
-            ProtocolConfig::Udp(udp) => match udp.expect_response {
-                true if udp.matching == UdpMatching::Raw => Self::UdpSocket,
-                _ => Self::Nothing,
+            ProtocolConfig::Udp(udp) => match (udp.expect_response, udp.matching) {
+                (true, UdpMatching::Raw) => Self::UdpSocket,
+                (true, UdpMatching::Sequenced) | (false, _) => Self::Nothing,
             },
             ProtocolConfig::Dns(_) => Self::DnsSocket,
         }
@@ -156,7 +156,7 @@ fn gets_no_answers(config: &TestConfig) -> bool {
             let is_exchange = matches!(tcp.mode, TcpTestMode::RR | TcpTestMode::CRR);
             !tcp.awaits_replies() || is_exchange && tcp.response_size.is_zero()
         }
-        _ => false,
+        ProtocolConfig::Http(_) | ProtocolConfig::Dns(_) | ProtocolConfig::Redis(_) => false,
     }
 }
 
@@ -281,38 +281,29 @@ pub struct Delays {
     pub longest: f64,
 }
 
-/// What became of a request without success.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    /// The target answered with an error.
-    Rejected,
-    TimedOut,
-    NoConnection,
-    /// The exchange with the target failed half way.
-    Broken,
-    /// It failed in the client.
-    FailedHere,
-    /// Not sent, because the worker was too far behind to take it.
-    Dropped,
-    /// Not sent, because too many others were not answered yet.
-    NotSent,
-    /// The generator made no request.
-    NotGenerated,
+netanvil_types::kinds! {
+    /// What became of a request without success.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Kind {
+        /// The target answered with an error.
+        Rejected,
+        TimedOut,
+        NoConnection,
+        /// The exchange with the target failed half way.
+        Broken,
+        /// It failed in the client.
+        FailedHere,
+        /// Not sent, because the worker was too far behind to take it.
+        Dropped,
+        /// Not sent, because too many others were not answered yet.
+        NotSent,
+        /// The generator made no request.
+        NotGenerated,
+    }
 }
 
 impl Kind {
-    pub const ALL: [Self; 8] = [
-        Self::Rejected,
-        Self::TimedOut,
-        Self::NoConnection,
-        Self::Broken,
-        Self::FailedHere,
-        Self::Dropped,
-        Self::NotSent,
-        Self::NotGenerated,
-    ];
-
     /// Whether the target has a part in it.
     pub fn is_of_target(self) -> bool {
         matches!(
@@ -706,7 +697,7 @@ fn failures(secs: f64, counts: &Counts, dropped: u64, totals: Option<(&Counts, u
         Kind::NotSent => counts.in_flight_drops,
         Kind::NotGenerated => counts.generator_errors,
     };
-    let all = Kind::ALL.into_iter().map(|kind| {
+    let all = Kind::ALL.iter().copied().map(|kind| {
         let failed = Failed {
             per_sec: rounded(of(counts, dropped, kind) as f64 / secs),
             total: totals.map_or(0, |(totals, dropped)| of(totals, dropped, kind)),
@@ -829,7 +820,7 @@ impl Figures {
     /// others have done, of what all were asked for.
     pub fn sum(parts: &[&Self], response: Quantiles, service: Quantiles) -> Self {
         let known: Vec<_> = parts.iter().filter(|part| part.done.is_some()).collect();
-        let failed = Kind::ALL.into_iter().map(|kind| {
+        let failed = Kind::ALL.iter().copied().map(|kind| {
             let parts = parts.iter().filter_map(|part| part.failed(kind));
             let failed = parts.fold(Failed::default(), |sum, part| Failed {
                 per_sec: sum.per_sec + part.per_sec,
@@ -939,7 +930,7 @@ impl Figures {
     pub fn failed_by_target(&self) -> Option<f64> {
         let done = self.done.filter(|done| *done > 0.0)?;
         let failed = self.failed.as_ref()?;
-        let of_target = Kind::ALL.into_iter().filter(|kind| kind.is_of_target());
+        let of_target = Kind::ALL.iter().copied().filter(|kind| kind.is_of_target());
         Some(of_target.map(|kind| failed.of(kind).per_sec).sum::<f64>() / done)
     }
 
@@ -954,7 +945,7 @@ impl Figures {
     pub fn unanswered_part(&self) -> Option<f64> {
         let (failed, unanswered) = (self.failed.as_ref()?, self.unanswered?);
         let is_done = |kind: &Kind| kind.is_of_target() || *kind == Kind::FailedHere;
-        let failures = Kind::ALL.into_iter().filter(is_done);
+        let failures = Kind::ALL.iter().copied().filter(is_done);
         let failures: f64 = failures.map(|kind| failed.of(kind).per_sec).sum();
         let all = (self.done? - failures).max(0.0) + unanswered;
         (all > 0.0).then(|| unanswered / all)

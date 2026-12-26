@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
+use crate::kinds;
+
 // ---------------------------------------------------------------------------
 // Protocol-generic spec bound
 // ---------------------------------------------------------------------------
@@ -229,25 +231,27 @@ pub enum ClientError {
     Panicked(String),
 }
 
-/// What became of a request, in the same terms for every protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    /// The target answered as it should. The only outcome with a latency.
-    Success,
-    /// The target answered with an error.
-    Rejected,
-    /// There was no usable connection to the target, for example because it
-    /// refused or the TLS handshake failed.
-    NotConnected,
-    /// There was no complete answer in time.
-    TimedOut,
-    /// The exchange failed, for example because the connection was reset.
-    Broken,
-    /// The load generator had too few connections or sockets, so the request
-    /// waited in vain for one, or could not wait for its answer any longer.
-    GaveUp,
-    /// The load generator could not issue the request.
-    NotIssued,
+kinds! {
+    /// What became of a request, in the same terms for every protocol.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Outcome {
+        /// The target answered as it should. The only outcome with a latency.
+        Success,
+        /// The target answered with an error.
+        Rejected,
+        /// There was no usable connection to the target, for example because it
+        /// refused or the TLS handshake failed.
+        NotConnected,
+        /// There was no complete answer in time.
+        TimedOut,
+        /// The exchange failed, for example because the connection was reset.
+        Broken,
+        /// The load generator had too few connections or sockets, so the request
+        /// waited in vain for one, or could not wait for its answer any longer.
+        GaveUp,
+        /// The load generator could not issue the request.
+        NotIssued,
+    }
 }
 
 /// What is known about the latency of a request.

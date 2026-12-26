@@ -228,15 +228,35 @@ fn read_head(head: &[u8]) -> Result<(u16, Framing), &'static str> {
     Ok((status, framing))
 }
 
+/// The thread that polls asks its server by the real clock, while a simulated
+/// test of an hour is over in a moment.
+///
+/// # Panics
+///
+/// On a simulated clock.
+pub(crate) fn needs_the_real_clock() {
+    assert!(
+        !netanvil_clock::is_simulated(),
+        "`external_metrics` is polled on a thread of its own, by the real clock. A test on a \
+         simulated clock gives its signals with `pushed_signal_source`, at the times at which \
+         it schedules them"
+    );
+}
+
 /// Poll the endpoint of a test on a thread of its own, so that a slow one does
 /// not delay the control loop, which also has to stop the test.
 ///
 /// Whenever the loop asks, it gets the value that came in since it last did.
 /// Polling twice per `control_interval` makes sure that there is one.
+///
+/// # Panics
+///
+/// On a simulated clock, which a thread of the system does not follow.
 pub fn make_signal_source(
     poller: HttpSignalPoller,
     control_interval: Duration,
 ) -> std::io::Result<crate::SignalSourceFn> {
+    needs_the_real_clock();
     let field = poller.field.clone();
     let (value_tx, value_rx) = flume::unbounded();
     let (stop_tx, stop_rx) = flume::bounded::<()>(0);

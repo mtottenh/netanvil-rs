@@ -3,16 +3,65 @@
 //! The engine starts its threads here. In a normal build, and on a thread that
 //! is not in a simulation, these functions start a thread of the system. Called
 //! on a thread with a simulated clock (feature `sim`), they start an *actor* on
-//! that thread instead: see [`sim`](crate::sim).
+//! that thread instead: a task that stands for the thread, and runs while the
+//! thread of the simulation waits. [`sim`](crate::sim) says how actors take
+//! turns, and what they cannot do.
 //!
 //! What a thread runs is given as a function that makes a future, so that the
 //! same code can be a task. There are two kinds:
 //!
 //! - [`spawn_owned`]: a loop that owns its thread and only waits through
 //!   [`owned`](crate::owned). On a thread of the system the future is run by
-//!   [`run_owned`](crate::run_owned).
+//!   [`run_owned`](crate::run_owned), where each of its waits keeps the thread.
+//!   As an actor it is polled again when one of its waits has ended. It has no
+//!   event loop in either case.
 //! - [`spawn_event_loop`]: a thread with an event loop of compio, which is
-//!   built on that thread.
+//!   built on that thread. An actor gets its event loop from the simulation
+//!   instead: one that is never asked for I/O, and has no pool of threads.
+//!
+//! The same call does either, so the code that starts threads does not know of
+//! simulations:
+//!
+//! ```
+//! use std::time::Duration;
+//! use netanvil_clock::{sim::Sim, sleep, thread};
+//!
+//! // Without this line, a thread of the system would sleep for an hour.
+//! let sim = Sim::start();
+//! let worker = thread::spawn_event_loop(
+//!     "worker".into(),
+//!     compio::runtime::Runtime::new,
+//!     || async {
+//!         let task = compio::runtime::spawn(sleep(Duration::from_secs(3600)));
+//!         task.await.unwrap();
+//!     },
+//!     |ended: thread::Outcome<std::io::Result<()>>| ended.unwrap().unwrap(),
+//! )
+//! .unwrap();
+//! worker.join().unwrap();
+//! assert_eq!(sim.elapsed(), Duration::from_secs(3600));
+//! ```
+//!
+//! # What an actor has in common with a thread
+//!
+//! - `main` is called once, when the thread begins, and makes the future.
+//! - `exited` is told how the future ended, with what it returned or what it
+//!   panicked with, when everything that the thread owned is gone: its tasks
+//!   and its event loop.
+//! - The [`JoinHandle`] tells whether the thread has ended, and waits for it.
+//!
+//! # Where an actor differs
+//!
+//! - `main`, the future and `exited` all run on the thread that has called the
+//!   function here.
+//! - `exited` runs where the thread of the simulation waits. If it panics,
+//!   that wait panics, so `|ended| ended.unwrap()` makes a panic of the actor
+//!   the failure of the test.
+//! - An actor does not outlive its simulation. One that is left when the
+//!   simulation ends is dropped without `exited` being told, and its
+//!   [`JoinHandle::join`] gives an error.
+//! - Only the thread of the simulation can wait for an actor to end, and not
+//!   in a task: [`JoinHandle::join`] panics elsewhere.
 
 use std::future::Future;
 use std::io;
@@ -48,7 +97,14 @@ impl JoinHandle {
     /// `exited`; an error here means that there was more to it.
     ///
     /// For an actor this is a wait of the thread of the simulation: everything
-    /// else goes on meanwhile.
+    /// else goes on meanwhile. An error means that the simulation has ended
+    /// before the actor.
+    ///
+    /// # Panics
+    ///
+    /// For an actor that has not ended, on any other thread than that of its
+    /// simulation, and in a task of the simulation: the actor could not go on
+    /// while they wait.
     pub fn join(self) -> std::thread::Result<()> {
         match self.0 {
             Inner::Thread(thread) => thread.join(),
@@ -70,7 +126,7 @@ where
 {
     #[cfg(feature = "sim")]
     if crate::sim::is_active() {
-        let actor = crate::sim::spawn_actor(&name, main, exited);
+        let actor = crate::sim::spawn_actor(&name, false, main, exited);
         return Ok(JoinHandle(Inner::Actor(actor)));
     }
     let thread = std::thread::Builder::new().name(name).spawn(move || {
@@ -103,7 +159,7 @@ where
     #[cfg(feature = "sim")]
     if crate::sim::is_active() {
         let exited = move |outcome: Outcome<Fut::Output>| exited(outcome.map(Ok));
-        let actor = crate::sim::spawn_actor(&name, main, exited);
+        let actor = crate::sim::spawn_actor(&name, true, main, exited);
         return Ok(JoinHandle(Inner::Actor(actor)));
     }
     let thread = std::thread::Builder::new().name(name).spawn(move || {

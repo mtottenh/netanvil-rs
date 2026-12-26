@@ -823,6 +823,10 @@ async fn wait_for_command(
     commands_open: &mut bool,
 ) -> Waited {
     if deadline.is_some_and(|d| d <= netanvil_clock::now()) {
+        // Behind, so there is nothing to wait for. On a simulated clock the
+        // other threads are tasks of this one, and now get the time that this
+        // one has used. A real clock is always where the thread is.
+        netanvil_clock::catch_up().await;
         return Waited::Elapsed;
     }
     if *commands_open {

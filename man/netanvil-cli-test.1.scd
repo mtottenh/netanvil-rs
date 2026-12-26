@@ -333,7 +333,8 @@ With *--api-port*, the test answers to:
 
 A request that is refused is answered with _{"ok": false, "error": "..."}_. The status
 is 400 if the body is wrong, 403 if the certificate is not for this, and 409 if the test
-has not started yet or sends no more requests.
+has not started yet or sends no more requests. It is 413 if the body is larger than 64 KiB,
+or than 64 MiB with new targets.
 
 # SIGNALS
 

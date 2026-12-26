@@ -50,6 +50,9 @@ impl ReusePolicy {
     }
 
     /// Whether a connection may carry requests other than the one that it was opened for.
+    ///
+    /// This looks at the kind of the policy alone. It is also true for `Mixed` with a ratio
+    /// of 0 or a lifetime of 1, although each request should open its own connection there.
     pub fn allows_reuse(&self) -> bool {
         !matches!(
             self.policy,

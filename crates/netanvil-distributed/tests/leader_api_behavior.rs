@@ -23,7 +23,7 @@ fn start_server() -> (String, Arc<LeaderApiState>) {
     serve(None)
 }
 
-/// A leader and its agent. As in the daemon, one thread does everything.
+/// A leader and its agent. Unlike in the daemon, one thread runs the tests and answers.
 fn start_leader_and_agent() -> String {
     start_leader_with_results().0
 }
@@ -323,6 +323,22 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     let (status, answer) = post(&addr, "/tests", &new.to_string());
     assert_eq!(status, 200, "{answer}");
 
+    // However many there are, whoever does not read the answer keeps no memory with them.
+    let mut long = old.clone();
+    long["targets"] = vec!["http://localhost:9999/a"; 4_000].into();
+    let (status, answer) = post(&addr, "/tests", &long.to_string());
+    assert_eq!(status, 400);
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("current format: "), "{error}");
+    assert!(error.contains("in headers, targets by"), "{error}");
+    assert!(error.len() < 10_000, "{}", error.len());
+    long["targets"] = vec!["http://localhost:9999/a"; 20_000].into();
+    let (status, answer) = post(&addr, "/tests", &long.to_string());
+    assert_eq!(status, 400);
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("unknown field"), "{error}");
+    assert!(error.contains("migration guide"), "{error}");
+
     // With a mistake, it is not known what was meant.
     let mut wrong = old;
     wrong["num_core"] = 3.into();
@@ -496,6 +512,53 @@ fn get_result_before_completion_returns_404() {
     let (status, resp) = get(&addr, &format!("/tests/{test_id}/result"));
     assert_eq!(status, 404);
     assert_eq!(resp["ok"], false);
+}
+
+/// A test can have as many criteria as it has room for.
+#[test]
+fn a_client_gets_one_large_result_and_one_long_list_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = serde_json::json!({
+        "info": {
+            "id": "t-1", "status": "completed", "config_summary": "",
+            "created_at": "2026-01-02T03:04:05Z", "completed_at": "2026-01-02T03:04:06Z",
+        },
+        "config": serde_json::from_str::<serde_json::Value>(&valid_spec_json()).unwrap(),
+        "result": {
+            "total_requests": 1, "total_errors": 0, "duration_secs": 1.0, "request_rate": 1.0,
+            "nodes": [{
+                "node_id": "n", "total_requests": 1, "total_errors": 0,
+                "current_rps": 1.0, "target_rps": 1.0,
+            }],
+        },
+    });
+    // More than the socket has room for.
+    let long = serde_json::Value::from("x".repeat(20_000_000));
+    test["result"]["nodes"][0]["error"] = long.clone();
+    test["info"]["error"] = long;
+    std::fs::write(dir.path().join("t-1.json"), test.to_string()).unwrap();
+    let (addr, _state) = serve_in(dir.path(), None);
+
+    for path in ["/tests/t-1/result", "/tests"] {
+        let addr = addr.clone();
+        let ask = move || {
+            let client = testing::client(Kind::Operator, Kind::Server);
+            let mut stream = testing::connect(&addr, &*client, Duration::from_secs(60));
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let begins = testing::ask(&mut stream, &request);
+            assert!(begins.starts_with("HTTP/1.1 200 "), "{begins:.100}");
+            stream
+        };
+        let begun = std::time::Instant::now();
+        let mut first = ask();
+        let usual = begun.elapsed();
+        let next = std::thread::spawn(ask);
+        std::thread::sleep(Duration::from_millis(200) + 5 * usual);
+        assert!(!next.is_finished(), "{path}");
+        first.read_to_end(&mut Vec::new()).unwrap();
+        next.join().unwrap();
+    }
 }
 
 #[test]
@@ -978,6 +1041,69 @@ fn a_test_with_a_large_plugin_is_accepted() {
     let (status, reply) = post(&addr, "/tests", &spec.to_string());
     assert_eq!(status, 200, "{reply}");
     assert_eq!(state.queue.list().len(), 1);
+    let id = reply["test"]["id"].as_str().unwrap();
+    let (status, shown) = get(&addr, &format!("/tests/{id}"));
+    assert_eq!(status, 200);
+    assert!(shown["config"]["plugin"] == spec["plugin"]);
+}
+
+/// Otherwise the agents would end the test, as they would hear nothing from their leader.
+#[test]
+fn a_test_goes_on_while_the_api_does_not_answer() {
+    let access = testing::access(Kind::Agent);
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    let workers = vec![agent.local_addr().unwrap().to_string()];
+    std::thread::spawn(move || agent.run());
+    let dir = tempfile::tempdir().unwrap();
+    let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+    let tls = testing::client(Kind::Leader, Kind::Agent);
+    let leader_metrics = LeaderMetricsState::new(tls.clone());
+    let config = QueueConfig {
+        workers,
+        tls,
+        external_metrics: None,
+        leader_metrics: leader_metrics.clone(),
+    };
+    let _ended = queue.run_on_own_thread(config).unwrap();
+
+    let access = testing::access(Kind::Server);
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let addr = service.local_addr().unwrap().to_string();
+    let state = LeaderApiState {
+        queue: queue.clone(),
+        leader_metrics,
+    };
+    let (go_on, held_up) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.unwrap().block_on(async {
+            // Like a request that takes very long.
+            tokio::spawn(async move { held_up.recv() });
+            leader_api::serve(service, state.into()).await
+        })
+    });
+
+    let server = recording::http();
+    let test = serde_json::json!({
+        "targets": [format!("http://{}/", server.addr)],
+        "duration": "1s", "cores": 1,
+        "rate": { "type": "Static", "rps": 20.0 },
+    });
+    let test = serde_json::from_value(test).unwrap();
+    let operator = testing::machine().caller(Port::LeaderServer, Kind::Operator, "olga");
+    let id = queue.enqueue(test, &operator).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = || queue.get_info(&id).unwrap().status;
+    while !status().is_final() {
+        assert!(std::time::Instant::now() < deadline, "{}", status());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(status(), TestStatus::Completed);
+    // Until now, nobody got an answer.
+    go_on.send(()).unwrap();
+    assert_eq!(get(&addr, &format!("/tests/{id}")).0, 200);
 }
 
 /// The leader keeps what it cannot write to the disk.

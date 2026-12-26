@@ -10,12 +10,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
+use axum::http::StatusCode;
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
-use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef, MAX_LEADERS};
+use netanvil_proto::cluster::{
+    random_id, LastUse, TestPhase, TestRef, MAX_AGENT_ERROR_BYTES, MAX_LEADERS,
+};
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine, PreparedTest};
-use netanvil_serve::{Caller, ServerTls, Service, Who};
+use netanvil_serve::{shortened_to, Caller, Refused, ServerTls, Service, Who};
 use netanvil_types::text::printable;
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
@@ -409,6 +412,8 @@ pub(crate) enum StartError {
     Rejected(String),
     /// The configuration is fine but the test did not come up.
     Failed(String),
+    /// The certificate of the client is not good any more.
+    NotAllowed(Refused),
 }
 
 impl From<NetAnvilError> for StartError {
@@ -465,8 +470,17 @@ impl Agent {
         self.node.lock().unwrap()
     }
 
-    /// Whether this node can run such a test at all.
-    fn check(&self, config: &TestConfig) -> Result<(), StartError> {
+    /// Whether the certificate of this client still counts. To be asked just before a test
+    /// starts: a large one takes a while to be read, and another one to make room.
+    pub fn check_client(&self, client: &Caller) -> Result<(), Refused> {
+        let is_good = self.tls.check(client.certificates());
+        is_good.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why))
+    }
+
+    /// Whether this node can run such a test at all. Takes long for a large one, so it is
+    /// up to whoever reads the test to call this, and not to [`start`](Self::start) and
+    /// [`prepare`](Self::prepare).
+    pub fn check(&self, config: &TestConfig) -> Result<(), StartError> {
         config.validate()?;
         self.policy.check(config)?;
         if config.plugin.is_some() {
@@ -481,8 +495,9 @@ impl Agent {
     /// went away and this future was dropped, nobody knows about the test any
     /// more, so it must not generate load.
     pub async fn start(&self, config: TestConfig, by: &By) -> Result<(), StartError> {
-        self.check(&config)?;
         self.wait_until_free().await;
+        self.check_client(&by.leader)
+            .map_err(StartError::NotAllowed)?;
         let load = config.planned_load();
         let launched = self.launch(config, load, None, by)?;
         let mut guard = AbandonOnDrop {
@@ -504,7 +519,6 @@ impl Agent {
         lease: Duration,
         by: &By,
     ) -> Result<(), StartError> {
-        self.check(&config)?;
         let launched = self.launch(config, load, Some(Owner::new(test, lease)), by)?;
         let number = launched.number;
         let agent = self.clone();
@@ -799,7 +813,7 @@ impl Agent {
                 total_errors = r.total_errors,
                 "test completed"
             ),
-            Err(e) => tracing::error!("test failed: {}", printable(&e.to_string())),
+            Err(e) => tracing::error!("test failed: {}", printable(&why_failed(e))),
         }
         let (mut outcome, error) = match result {
             Ok(result) => (
@@ -818,7 +832,7 @@ impl Agent {
             Err(e) => (
                 Outcome {
                     result: None,
-                    error: Some(e.to_string()),
+                    error: Some(why_failed(&e)),
                     invalid: matches!(e, NetAnvilError::Config(_)),
                 },
                 Some(e),
@@ -845,6 +859,11 @@ impl Agent {
         }
         current
     }
+}
+
+/// For the log, and for whoever asks for the result.
+fn why_failed(error: &NetAnvilError) -> String {
+    shortened_to(MAX_AGENT_ERROR_BYTES, error.to_string())
 }
 
 /// Abandons a test that was started by hand when its client goes away.
@@ -893,7 +912,7 @@ fn run_unless_abandoned(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use netanvil_certs::testing;
     use netanvil_serve::{Kind, Port};
@@ -917,8 +936,11 @@ mod tests {
     }
 
     fn agent() -> Agent {
+        agent_with(testing::access(Kind::Agent).tls)
+    }
+
+    pub(crate) fn agent_with(tls: Arc<dyn ServerTls>) -> Agent {
         let start_timeout = Duration::from_secs(1);
-        let tls = testing::access(Kind::Agent).tls;
         Agent::new(
             NodeId("a".into()),
             "127.0.0.1:1".into(),
@@ -933,6 +955,43 @@ mod tests {
             leader: testing::machine().caller(Port::Agent, Kind::Leader, "leader1"),
             address: "127.0.0.1".parse().unwrap(),
         }
+    }
+
+    /// An agent, and somebody whose certificate is revoked since a moment ago.
+    pub(crate) fn with_a_revoked_client() -> (Agent, By) {
+        let machine = testing::Machine::new();
+        let tls = machine.server(Kind::Agent);
+        let agent = Agent {
+            tls: tls.clone(),
+            ..agent()
+        };
+        let leader = machine.caller(Port::Agent, Kind::Leader, "leader1");
+        assert_eq!(agent.check_client(&leader), Ok(()));
+        let ca = machine.dir().ca().unwrap();
+        let revoked = [leader.who().serial.clone()];
+        machine.dir().revoke(&ca, &revoked, machine.now()).unwrap();
+        tls.refresh();
+        let by = By {
+            leader,
+            ..by_somebody()
+        };
+        (agent, by)
+    }
+
+    /// It takes a while until a large test was read.
+    #[tokio::test]
+    async fn a_client_is_checked_again_when_its_test_starts() {
+        let (agent, by) = with_a_revoked_client();
+        let test = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let Err(StartError::NotAllowed(refused)) = agent.start(test, &by).await else {
+            panic!("it has started, or has failed for another reason");
+        };
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert!(refused.error.contains("revoked"), "{}", refused.error);
+        assert!(agent.lock().test.is_none());
     }
 
     fn await_end(agent: &Agent) {
@@ -1009,6 +1068,24 @@ mod tests {
         test.stop_now();
         drop(node);
         await_end(&agent);
+    }
+
+    /// The leader asks for it with every report, and it is kept until the next test.
+    #[test]
+    fn an_error_that_repeats_a_long_target_is_shortened() {
+        let agent = agent();
+        let config = TestConfig {
+            targets: vec![format!("tcp://{}:1", "a".repeat(1 << 20))],
+            ..Default::default()
+        };
+        let load = config.planned_load();
+        assert!(agent.launch(config, load, None, &by_somebody()).is_ok());
+        await_end(&agent);
+        let node = agent.lock();
+        let outcome = node.test.as_ref().unwrap().outcome.as_ref().unwrap();
+        let error = outcome.error.as_ref().unwrap();
+        assert_eq!(error.len(), MAX_AGENT_ERROR_BYTES, "{error:.200}");
+        assert!(outcome.invalid);
     }
 
     #[test]

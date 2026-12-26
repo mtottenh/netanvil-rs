@@ -43,7 +43,7 @@ use crate::agents::{
     REQUEST_TIMEOUT,
 };
 use crate::allocation::{allocate, divide, Capacity};
-use crate::client::{AgentCertificate, NodeClient, NodeError};
+use crate::client::{brief, AgentCertificate, NodeClient, NodeError};
 use crate::live::{Live, Seen};
 use crate::node_window::{NodeWindow, NodeWindows};
 use crate::pace::Pace;
@@ -297,7 +297,7 @@ impl Node {
     /// `why` can be in the agent's own words.
     fn fail(&mut self, why: String) {
         if self.error.is_none() {
-            let why = printable(&why).into_owned();
+            let why = brief(&why);
             tracing::error!(node = %self.id, "{why}");
             self.error = Some(why);
         }

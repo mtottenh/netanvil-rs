@@ -835,10 +835,11 @@ fn a_running_test_is_stored_as_running() {
     let id = leader.enqueue(submitted(&server), &operator()).unwrap();
     run_scheduler(&leader, &[&start_agent(1)]);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while leader.get_info(&id).unwrap().status != TestStatus::Running {
+    while server.requests().is_empty() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Before anything happens, and not only in memory.
     assert_eq!(
         leader.get_entry(&id).unwrap().info.status,
         TestStatus::Running

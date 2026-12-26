@@ -115,20 +115,21 @@ pub fn run(
         leader_metrics: leader_metrics.clone(),
     };
 
-    // Single tokio runtime for the entire control plane.
-    // All async components (API server, test scheduler, metrics server)
-    // run cooperatively on one thread via select! — no Send required.
-    // Agents end a test if they do not hear from here for too long.
+    // Two threads: one runs the tests, and this one answers clients. Agents end a test if
+    // they do not hear from the first one for too long, so it does nothing for others.
     let _responsive = netanvil_core::priority::stay_responsive();
+    let scheduler = queue
+        .run_on_own_thread(queue_config)
+        .context("cannot start the thread that runs the tests")?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        // They work on large bodies, which can wait.
+        .on_thread_start(netanvil_core::priority::be_ordinary)
         .build()
         .context("failed to create tokio runtime")?;
 
     let ended = rt.block_on(async move {
         let mut signals = Signals::new()?;
-        // Ends when it is shut down.
-        let scheduler = queue.run_scheduler(queue_config);
         let api = netanvil_distributed::leader_api::serve(api, state);
         let metrics = async {
             match metrics {
@@ -155,7 +156,12 @@ pub fn run(
             signals.next().await;
         };
         tokio::select! {
-            _ = scheduler => Ok(()),
+            ended = scheduler => ended.map_err(|_| {
+                anyhow!(
+                    "the thread \"netanvil-tests\", which runs the tests, has ended because of a \
+                     mistake in this program: its last message is above"
+                )
+            }),
             result = api => result.context("leader API server failed"),
             result = metrics => result.context("metrics server failed"),
             result = health => result.context("health port failed"),

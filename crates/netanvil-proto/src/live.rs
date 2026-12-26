@@ -111,12 +111,13 @@ impl Window {
 }
 
 impl LiveView {
-    /// The test is over. The totals stay, but nothing has a rate or a latency any more.
+    /// The test is over. Totals and counters stay, but nothing has a rate or a latency any
+    /// more.
     pub fn end(&mut self) {
         self.remaining_secs = 0.0;
         self.target_rps = 0.0;
         self.window = None;
-        self.controller_state.clear();
+        self.controller_state.retain(ControllerMetric::is_counter);
         for agent in self.agents.iter_mut().flatten() {
             agent.active = false;
             agent.target_rps = 0.0;

@@ -35,7 +35,7 @@ pub fn write(view: Option<&LiveView>, node_id: Option<&str>) -> String {
         out.window(view, window);
         out.agents(view.agents.as_deref());
         for metric in &view.controller_state {
-            let kind = match metric.name.ends_with("_total") {
+            let kind = match metric.is_counter() {
                 true => "counter",
                 false => "gauge",
             };
@@ -741,9 +741,10 @@ mod tests {
                 "netanvil_node_requests_per_second{node_id=\"a\"} 0",
                 "netanvil_node_certificate_end_timestamp_seconds{node_id=\"a\"} 2000000000",
                 "netanvil_latency_seconds_count 90",
+                "netanvil_arbiter_backoffs_total 3",
             ],
         );
-        for name in ["window", "spin", "saturated", "arbiter"] {
+        for name in ["window", "spin", "saturated", "arbiter_floor"] {
             assert!(!text.contains(&format!("_{name}")), "{name} is in {text}");
         }
     }

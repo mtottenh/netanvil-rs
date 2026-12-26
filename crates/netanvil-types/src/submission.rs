@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    DnsProtocolConfig, EventLogOutput, HttpProtocolConfig, ProtocolConfig, RedisProtocolConfig,
-    TcpProtocolConfig, TlsClientConfig, UdpProtocolConfig,
+    ConnectionConfig, DnsProtocolConfig, EventLogOutput, HttpProtocolConfig, ProtocolConfig,
+    RedisProtocolConfig, TcpProtocolConfig, TlsClientConfig, UdpProtocolConfig,
 };
 use crate::{NetAnvilError, Result, Secret, TestConfig};
 
@@ -129,6 +129,13 @@ impl SubmissionPolicy {
                 false => check_name("event_log.output_dir", output_dir)?,
             }
         }
+        // Numbers and switches, of every protocol that has them.
+        let (None
+        | Some(ConnectionConfig {
+            max_connections: _,
+            connection_policy: _,
+            tcp_fast_open: _,
+        })) = protocol.connections();
         match protocol {
             ProtocolConfig::Http(http) => check_http(http),
             // What to send, and numbers and switches for sending it. None is a

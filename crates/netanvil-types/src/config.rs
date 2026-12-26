@@ -741,6 +741,13 @@ impl TestConfig {
             control_trace: _,
             criteria: _,
         } = self;
+        // Of every protocol that has some. None of them is for secrets.
+        let (None
+        | Some(ConnectionConfig {
+            max_connections: _,
+            connection_policy: _,
+            tcp_fast_open: _,
+        })) = protocol.connections();
         let mut secrets = Vec::new();
         match protocol {
             ProtocolConfig::Http(http) => {

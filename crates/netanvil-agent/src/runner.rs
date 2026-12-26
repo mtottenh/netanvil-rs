@@ -63,7 +63,6 @@ pub struct NodeSide {
     number: u64,
     shared_state: SharedState,
     progress: Progress,
-    insight: Insight,
     connections: Option<Connections>,
     artifacts: Artifacts,
     error: flume::Sender<NetAnvilError>,
@@ -75,6 +74,9 @@ pub(crate) struct Connections {
     pub ready: flume::Sender<()>,
     pub permit: Option<SendPermit>,
     pub gate: Option<flume::Receiver<Placement>>,
+    /// Is told about the threads and the workers of the test, for those who ask
+    /// the agent about them.
+    pub insight: Insight,
 }
 
 impl NodeSide {
@@ -83,7 +85,6 @@ impl NodeSide {
         number: u64,
         shared_state: SharedState,
         progress: Progress,
-        insight: Insight,
         connections: Connections,
         artifacts: Artifacts,
         error: flume::Sender<NetAnvilError>,
@@ -93,7 +94,6 @@ impl NodeSide {
             number,
             shared_state,
             progress,
-            insight,
             connections: Some(connections),
             artifacts,
             error,
@@ -116,7 +116,7 @@ impl NodeSide {
             return Hooks::new();
         };
         let (recorder, signals) = (Rc::new(self.progress.recorder()), self.shared_state.clone());
-        let insight = self.insight.clone();
+        let insight = connections.insight;
         let onlooker = insight.onlooker(recorder.clone());
         let (reports, updates) = (onlooker.clone(), self.shared_state.clone());
         let (draining, number) = (self.agent.clone(), self.number);

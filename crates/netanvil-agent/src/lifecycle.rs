@@ -735,13 +735,13 @@ impl Agent {
             ready: ready_tx,
             permit,
             gate: gate_rx,
+            insight,
         };
         let node = NodeSide::new(
             self.clone(),
             number,
             shared_state,
             progress,
-            insight,
             connections,
             artifacts,
             error_tx,

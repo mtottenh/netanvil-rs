@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,8 @@ use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::Router;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -1306,6 +1309,98 @@ fn unfinished_handshakes_do_not_keep_others_out() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// Wait until everything has arrived at the other end.
+fn has_arrived(stream: &TcpStream) {
+    let mut left: libc::c_int = 1;
+    while left > 0 {
+        std::thread::sleep(Duration::from_millis(1));
+        // SAFETY: the pointer is to a valid, writable number.
+        let done = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut left) };
+        assert_eq!(done, 0);
+    }
+}
+
+/// Knows how many handshakes a service has answered: each asks for its certificate once.
+#[derive(Debug)]
+struct Counted {
+    certificate: Arc<dyn ResolvesServerCert>,
+    handshakes: Arc<AtomicUsize>,
+}
+
+impl ResolvesServerCert for Counted {
+    fn resolve(&self, hello: ClientHello) -> Option<Arc<CertifiedKey>> {
+        self.handshakes.fetch_add(1, Ordering::Relaxed);
+        self.certificate.resolve(hello)
+    }
+}
+
+/// Of those that begin at the same moment, a request on an open connection waits for one
+/// at most.
+#[test]
+fn many_handshakes_do_not_hold_up_whoever_has_a_connection() {
+    let tls = Tls::new();
+    let handshakes = Arc::<AtomicUsize>::default();
+    let mut config = ServerConfig::clone(&tls.config());
+    config.cert_resolver = Arc::new(Counted {
+        certificate: config.cert_resolver,
+        handshakes: handshakes.clone(),
+    });
+    *tls.config.lock().unwrap() = config.into();
+    #[derive(Clone)]
+    struct Shared {
+        handshakes: Arc<AtomicUsize>,
+        begin: Sender<()>,
+        wait: Arc<Mutex<Receiver<()>>>,
+    }
+    #[utoipa::path(get, path = "/handshakes", responses((status = 200)))]
+    async fn count(State(shared): State<Shared>) -> String {
+        format!("{} handshakes", shared.handshakes.load(Ordering::Relaxed))
+    }
+    // Nothing else goes on meanwhile.
+    #[utoipa::path(get, path = "/busy", responses((status = 200)))]
+    async fn busy(State(shared): State<Shared>) {
+        shared.begin.send(()).unwrap();
+        shared.wait.lock().unwrap().recv().unwrap();
+    }
+    let (begin, begun) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel();
+    let routes = Routes::default()
+        .add(Permission::ReadTests, route!(count))
+        .add(Permission::ReadTests, route!(busy))
+        .with_state(Shared {
+            handshakes,
+            begin,
+            wait: Mutex::new(wait).into(),
+        });
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls)).unwrap();
+    let addr = serve(service, routes);
+
+    let mut others: Vec<_> = (0..100).map(|_| connect(addr, None)).collect();
+    let request = |path| format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+    let mut open = [(); 2].map(|()| connect(addr, Some(OPERATOR)));
+    for stream in &mut open {
+        // When it is answered, all before it wait for a handshake.
+        ask(stream, &request("/handshakes")).unwrap();
+    }
+    let [first, second] = &mut open;
+    first.write_all(request("/busy").as_bytes()).unwrap();
+    begun.recv().unwrap();
+    for stream in &mut others {
+        stream.conn.write_tls(&mut stream.sock).unwrap();
+        has_arrived(&stream.sock);
+    }
+    second.write_all(request("/handshakes").as_bytes()).unwrap();
+    has_arrived(&second.sock);
+    go_on.send(()).unwrap();
+    let answer = ask(second, "").unwrap();
+    let count = answer
+        .strip_suffix(" handshakes")
+        .and_then(|a| a.rsplit('\n').next());
+    let count: usize = count.unwrap().parse().unwrap();
+    // Two are those of the open connections.
+    assert!((2..=3).contains(&count), "{count}");
 }
 
 #[test]

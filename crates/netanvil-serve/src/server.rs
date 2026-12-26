@@ -169,30 +169,35 @@ async fn converse(
     slot: &Slot,
 ) -> Ended {
     let requests = async {
-        if !begins_with_tls(&stream).await? {
-            // Closing the connection would leave the client guessing.
-            return ask_for_tls(stream).await;
-        }
-        let tls = TlsAcceptor::from(guard.tls.config());
-        let stream = match tls.accept(stream).into_fallible().await {
-            Ok(stream) => stream,
-            Err((why, stream)) => {
-                guard.audit.record_no_connection(address, &why);
-                // The client has been told as well.
-                let _ = hang_up(stream).await;
-                return Err(why.into());
+        // Nobody needs a turn to wait for this.
+        let is_tls = begins_with_tls(&stream).await?;
+        let requests = async {
+            if !is_tls {
+                // Closing the connection would leave the client guessing.
+                return ask_for_tls(stream).await;
             }
+            let tls = TlsAcceptor::from(guard.tls.config());
+            let stream = match tls.accept(stream).into_fallible().await {
+                Ok(stream) => stream,
+                Err((why, stream)) => {
+                    guard.audit.record_no_connection(address, &why);
+                    // The client has been told as well.
+                    let _ = hang_up(stream).await;
+                    return Err(why.into());
+                }
+            };
+            let certificates = stream.get_ref().1.peer_certificates();
+            let certificates = certificates.unwrap_or_default().into();
+            let peer = Peer {
+                client: guard.rules.client(address, certificates).into(),
+                place: slot.place.clone(),
+                service: guard.tls.clone(),
+            };
+            // If there is none, the answer to the request says so.
+            peer.has_room(&guard.limits);
+            answer(stream, router, peer, &guard.limits).await
         };
-        let certificates = stream.get_ref().1.peer_certificates();
-        let certificates = certificates.unwrap_or_default().into();
-        let peer = Peer {
-            client: guard.rules.client(address, certificates).into(),
-            place: slot.place.clone(),
-            service: guard.tls.clone(),
-        };
-        // If there is none, the answer to the request says so.
-        peer.has_room(&guard.limits);
-        answer(stream, router, peer, &guard.limits).await
+        slot.in_turns(requests).await
     };
     let patience = async {
         tokio::time::sleep(guard.limits.unproven).await;

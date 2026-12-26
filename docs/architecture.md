@@ -1383,6 +1383,14 @@ trips. With 4096 places and *t* = 100 ms, that is 98% at 1000 connections per se
 30% at 50,000. A client behind the same address as the attacker has only a quarter of
 the places. Connections that are already proven stay open.
 
+As long as nobody has proven who is at the other end, a connection takes turns with the
+others. A TLS handshake keeps the thread that answers everybody busy for up to a few
+milliseconds, in two steps, and thousands can begin at the same moment. So the service does
+one step of one of them, then it looks at the network and answers whoever has proven who
+that is, and only then comes the next step. The connections of one address stand in one
+line, and the lines take turns: a new client waits before each of its steps for one of each
+other address at most, however many connections that has.
+
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that
 of another one, for which the service looks in this order:

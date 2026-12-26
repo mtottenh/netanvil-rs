@@ -2,9 +2,12 @@
 //! they are.
 
 use std::collections::HashMap;
+use std::future::{poll_fn, Future};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -70,13 +73,18 @@ struct Places {
     /// No number is used twice.
     next: u64,
     random: RandomState,
+    turn: Turn,
 }
 
 struct Open {
     number: u64,
     client: IpAddr,
     close: Arc<Notify>,
+    turn: Turn,
 }
+
+/// Whoever has locked it can go on. The next one is always who has waited longest.
+type Turn = Arc<tokio::sync::Mutex<()>>;
 
 /// An open connection of somebody who has proven who that is.
 struct Proven {
@@ -111,8 +119,13 @@ impl Connections {
         places.next += 1;
         let limit = limits.unproven_per_client();
         let Places {
-            unproven, random, ..
+            unproven,
+            random,
+            turn: turn_of_all,
+            ..
         } = &mut *places;
+        let own = unproven.iter().find(|open| open.client == client);
+        let turn = own.map(|open| open.turn.clone()).unwrap_or_default();
         let has_too_many = !is_loopback(client) && count(unproven.iter(), client) >= limit;
         if has_too_many || unproven.len() >= limits.unproven_connections {
             // Whoever has too many only takes from its own.
@@ -123,10 +136,12 @@ impl Connections {
             }
         }
         let close = Arc::<Notify>::default();
+        let turns = [turn.clone(), turn_of_all.clone()];
         unproven.push(Open {
             number,
             client,
             close: close.clone(),
+            turn,
         });
         let connections = self.clone();
         Slot {
@@ -135,6 +150,7 @@ impl Connections {
                 number,
             },
             close,
+            turns,
         }
     }
 }
@@ -270,12 +286,39 @@ impl Place {
 pub(crate) struct Slot {
     pub place: Place,
     close: Arc<Notify>,
+    /// First that among the connections of the same client, then that among all.
+    turns: [Turn; 2],
 }
 
 impl Slot {
     /// Returns when the connection has to make room for another one.
     pub async fn lost(&self) {
         self.close.notified().await;
+    }
+
+    /// Do this in turns with all other connections, until the client has proven who it is:
+    /// each time as much as can be done without waiting for anything.
+    ///
+    /// A handshake takes the thread that serves everybody up to a few milliseconds, and
+    /// thousands can begin at the same moment. Whoever has proven who that is waits for one
+    /// such step at most, and everybody else for one of each other client.
+    pub async fn in_turns<F: Future>(&self, work: F) -> F::Output {
+        let mut work = pin!(work);
+        while !self.place.is_proven() {
+            let [own, all] = &self.turns;
+            let mut turns = Some((own.lock().await, all.lock().await));
+            // The others come first who can go on now.
+            tokio::task::yield_now().await;
+            let ended = poll_fn(|cx| match turns.take() {
+                Some(_turns) => work.as_mut().poll(cx).map(Some),
+                // It is what the work waits for.
+                None => Poll::Ready(None),
+            });
+            if let Some(output) = ended.await {
+                return output;
+            }
+        }
+        work.await
     }
 }
 
@@ -548,6 +591,47 @@ mod tests {
         }
         assert!(!proves(&admit()));
         assert!(slots.iter().all(is_open));
+    }
+
+    /// However many connections somebody has, others wait for one step of these at most.
+    #[tokio::test]
+    async fn whoever_has_not_proven_who_that_is_takes_turns() {
+        let limits = Limits::default();
+        let connections = Connections::default();
+        let steps = Arc::<Mutex<String>>::default();
+        let begin = |name: char| {
+            let ip = [192, 0, 2, name as u8].into();
+            let slot = connections.admit(ip, &limits);
+            if name == 'P' {
+                assert!(slot.place.prove(operator("o"), &limits));
+            }
+            let steps = steps.clone();
+            tokio::spawn(async move {
+                let work = async {
+                    for _ in 0..3 {
+                        steps.lock().unwrap().push(name);
+                        // The next step could be at once.
+                        tokio::task::yield_now().await;
+                    }
+                };
+                slot.in_turns(work).await
+            })
+        };
+        // `m` has many connections, and only `P` has proven who that is.
+        let others = "abcdefgh";
+        let names = "m".repeat(20) + others + "P";
+        let all: Vec<_> = names.chars().map(begin).collect();
+        for one in all {
+            one.await.unwrap();
+        }
+        let steps = steps.lock().unwrap();
+        assert_eq!(steps.len(), 3 * names.len());
+        let before_last = |name| steps.rsplit_once(name).unwrap().0;
+        assert!(before_last('P').replace('P', "").len() <= 4, "{steps}");
+        for other in others.chars() {
+            let of_many = before_last(other).matches('m').count();
+            assert!(of_many <= 4, "{other}: {steps}");
+        }
     }
 
     #[test]

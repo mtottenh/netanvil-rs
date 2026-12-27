@@ -188,10 +188,18 @@ If a proxy or a tunnel runs on this machine, everybody who comes through it has 
 address, for which the daemon has no limit. So let the proxy limit how many connections one
 address can have and open. Otherwise a single stranger can keep all others from logging in.
 
-Strangers with thousands of addresses can open so many connections that the daemon closes those
-of others before it has answered, mostly of those who come from an address for the first time.
-They have to try again, as *netanvil-cli login* does by itself for 10 seconds. A firewall that
-only lets through the networks of your users prevents that.
+Strangers with thousands of addresses can open so many connections that the daemon has no time
+for all, and closes some before they are open. That hardly concerns anybody from whose address
+somebody has logged in or shown a certificate since the daemon was started (it remembers 1024
+of them). Everybody else has to try again. *netanvil-cli login* and *netanvil-cli watch* do that
+by themselves for 10 seconds. With another program, first repeat a request that only reads
+something, until there is an answer:
+
+	curl --cacert ca.crt --cert client.crt --key client.key --connect-timeout 2 --retry 20 --retry-delay 1 --retry-all-errors https://leader:8080/tests
+
+On the machine on which this was measured, every second connection from a new address got
+through with 1,500 new ones per second, and every fifth with 5,000. A firewall that only lets
+through the networks of your users prevents all of that.
 
 # AUDIT LOG
 

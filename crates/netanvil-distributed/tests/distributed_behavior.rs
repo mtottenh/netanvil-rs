@@ -66,7 +66,7 @@ fn start_agent() -> String {
 
 /// How the leader reaches them.
 fn new_client() -> HttpNodeClient {
-    HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap()
+    HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent))
 }
 
 /// Run a test on these agents.

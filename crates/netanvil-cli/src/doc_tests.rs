@@ -35,7 +35,7 @@ use netanvil_certs::{files, Files, Lifetime, Places, Request};
 use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVALS, MIN_LIMIT};
 use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
-use netanvil_distributed::client::MAX_ANSWER_BYTES;
+use netanvil_distributed::client::{MAX_ANSWER_BYTES, REACHED_WITHIN};
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
 use netanvil_distributed::{TestInfo, TestQueue, LOOK_AGAIN};
 use netanvil_login::{roles, Entrance, Issuer};
@@ -836,7 +836,7 @@ fn services(method: &str, path: &str) -> Vec<(Port, Permission)> {
 
 fn check_curl(args: &[&str]) -> Result<(), String> {
     let (mut method, mut url, mut body, mut is_json) = (None, None, None, false);
-    let (mut ca, mut certificate, mut key) = (None, None, None);
+    let (mut ca, mut certificate, mut key, mut is_repeated) = (None, None, None, false);
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
         let mut value = || args.next().copied().ok_or(format!("{arg} needs a value"));
@@ -850,6 +850,10 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
             "--cacert" => ca = Some(value()?),
             "--cert" => certificate = Some(value()?),
             "--key" => key = Some(value()?),
+            "--connect-timeout" | "--retry" | "--retry-delay" => {
+                value()?.parse::<u32>().map_err(|e| format!("{arg}: {e}"))?;
+            }
+            "--retry-all-errors" => is_repeated = true,
             "-s" | "-sS" | "-f" => {}
             _ if arg.starts_with("http") && url.is_none() => url = Some(arg),
             _ => return Err(format!("the test does not know the curl argument {arg}")),
@@ -860,6 +864,9 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
     let (_, path) = rest.ok_or("no https")?.split_once('/').ok_or("no path")?;
     let path = format!("/{}", path.split('?').next().unwrap_or_default());
     let method = method.unwrap_or(if body.is_some() { "POST" } else { "GET" });
+    if is_repeated && method != "GET" {
+        return Err(format!("{method} {path} could be carried out twice"));
+    }
     let mut services = services(method, &path);
     if services.is_empty() {
         return Err(format!("no API has {method} {path}"));
@@ -2364,10 +2371,12 @@ fn limits_of_logins() -> Vec<Place> {
         ),
         (
             architecture,
-            paragraph_with(architecture, "`login` opens"),
+            paragraph(architecture, "A client gets on faster"),
             vec![
                 format!("one every {} ms ", Connector::PAUSE.as_millis()),
                 format!("for {reached} seconds at most"),
+                format!("an agent for {} seconds", REACHED_WITHIN.as_secs_f64()),
+                format!("at most {} more connections", Connector::MORE),
             ],
         ),
         (
@@ -2376,9 +2385,17 @@ fn limits_of_logins() -> Vec<Place> {
             vec![format!("others for {reached} seconds")],
         ),
         (
+            watch,
+            paragraph(watch, "If the leader does not answer at the beginning"),
+            vec![format!("others for {reached} seconds")],
+        ),
+        (
             daemon,
             paragraph(daemon, "Strangers with thousands of addresses"),
-            vec![format!("itself for {reached} seconds")],
+            vec![
+                format!("remembers {}", Service::KNOWN_CLIENTS),
+                format!("by themselves for {reached} seconds"),
+            ],
         ),
         (
             architecture,

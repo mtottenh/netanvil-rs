@@ -242,14 +242,111 @@ fn whoever_is_no_such_leader_is_recognised() {
 }
 
 /// Else, nobody would know that a view has stopped to say what happens.
-#[test]
-fn a_leader_that_says_nothing_is_not_waited_for() {
+#[tokio::test(start_paused = true)]
+async fn a_leader_that_says_nothing_is_not_waited_for() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let started = Instant::now();
-    let said = error_at(operator(&addr)).to_string();
-    assert!(started.elapsed() < Duration::from_secs(20));
-    assert_eq!(said, "it says nothing for 5 s");
+    let leader = operator(&listener.local_addr().unwrap().to_string());
+    let started = tokio::time::Instant::now();
+    let error = leader.tests().await.unwrap_err();
+    assert!(matches!(error, LeaderError::Refused(_)));
+    assert_eq!(error.to_string(), "it says nothing for 10 s");
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+}
+
+/// The same if it falls silent before its answer, or in the middle of it.
+#[test]
+fn a_leader_that_falls_silent_is_not_waited_for() {
+    let silent = |begin: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let access = testing::access(Kind::Server);
+            let mut open = Vec::new();
+            for stream in listener.incoming().flatten() {
+                let connection = ServerConnection::new(access.tls.config()).unwrap();
+                let mut stream = StreamOwned::new(connection, stream);
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(begin.as_bytes());
+                let _ = stream.flush();
+                open.push(stream);
+            }
+        });
+        operator(&addr)
+    };
+    let before = silent("");
+    let meanwhile = silent("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{");
+    let answers = async { tokio::join!(before.tests(), meanwhile.tests()) };
+    let (before, meanwhile) = runtime().block_on(answers);
+    for answer in [before, meanwhile] {
+        let error = answer.unwrap_err();
+        assert!(matches!(error, LeaderError::NoAnswer(_)));
+        assert_eq!(error.to_string(), "it says nothing for 5 s");
+    }
+}
+
+/// It is as with a leader to which more strangers connect than it has time for: it closes
+/// the first connection and never looks at the second one, or any after the third.
+#[tokio::test]
+async fn a_view_begins_when_connections_are_closed_or_ignored() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (leader, _) = start_leader();
+    let way = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = operator(&way.local_addr().unwrap().to_string());
+    let relay = async {
+        drop(way.accept().await.unwrap());
+        let _ignored = way.accept().await.unwrap();
+        let (mut view, _) = way.accept().await.unwrap();
+        let mut leader = TcpStream::connect(&leader).await.unwrap();
+        tokio::io::copy_bidirectional(&mut view, &mut leader).await
+    };
+    let looks = async {
+        for _ in 0..3 {
+            assert!(client.tests().await.unwrap().is_empty());
+        }
+    };
+    tokio::select! {
+        () = looks => {}
+        ended = relay => panic!("{ended:?}"),
+    }
+}
+
+/// So nothing is done twice, however the connection ends.
+#[test]
+fn a_command_goes_out_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = operator(&listener.local_addr().unwrap().to_string());
+    let (send, sent) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let access = testing::access(Kind::Server);
+        // It hangs up as soon as it has read a request.
+        for stream in listener.incoming().flatten() {
+            let connection = ServerConnection::new(access.tls.config()).unwrap();
+            let (mut stream, mut request) = (StreamOwned::new(connection, stream), [0; 4096]);
+            if let Ok(read @ 1..) = stream.read(&mut request) {
+                let request = String::from_utf8_lossy(&request[..read]);
+                let request = request.split(" HTTP/").next().unwrap();
+                send.send(request.to_string()).unwrap();
+            }
+        }
+    });
+    let check = |result: Result<(), LeaderError>, expected: &str| {
+        let error = result.unwrap_err();
+        assert!(matches!(error, LeaderError::NoAnswer(_)));
+        let said = error.to_string();
+        assert!(
+            said.contains("before all of its answer was there"),
+            "{said}"
+        );
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [expected]);
+    };
+    let (runtime, id) = (runtime(), TestId("t-1".into()));
+    let hold = runtime.block_on(client.hold(&id, 5.0));
+    check(hold, "PUT /tests/t-1/hold");
+    let release = runtime.block_on(client.release(&id));
+    check(release, "DELETE /tests/t-1/hold");
+    let stop = runtime.block_on(client.stop(&id, true));
+    check(stop, "DELETE /tests/t-1?now=true");
 }
 
 #[test]

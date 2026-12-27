@@ -1675,9 +1675,21 @@ it can, and these at once. In the order in which they have come, all of them wou
 before it is their turn. All that have come since a new one last had a turn count as equally
 new, and one of them is next at random. So each has the same chance, and nobody gets ahead by
 sending its first message at the right moment. The others are closed when they have to make
-room, so a client gets on faster with another connection than by waiting for the first one.
-`login` opens one every 250 ms until one of them is through its handshake, for 10 seconds at
-most. Whoever comes from a known address hardly notices any of this.
+room. If the service accepted only as many connections as it can serve, the system would
+ignore some of the others, and their clients would try again by themselves after 1, 3 and 7
+seconds. But nobody goes before others there, so those from known addresses would have to wait
+as long.
+
+A client gets on faster with another connection than by waiting for the first one. So
+`login`, `watch` and leaders have a `Connector`: whenever they need a connection, it opens one
+every 250 ms until one of them is through its handshake, and closes the others. It goes on for
+10 seconds at most, and for a leader that wants to reach an agent for 4.75 seconds. However
+many agents do not answer, a leader has at most 32 more connections at the same time than it
+needs. Requests only go out over a connection that is open, so none has to go out twice for
+that. Other programs have to try again by themselves: on the machine on which this was
+measured, every second connection from a new address got through with 1,500 new ones per
+second, and every fifth with 5,000. Whoever comes from a known address hardly notices any of
+this.
 
 The service remembers 1024 addresses, for each certificate the last 32. A successful login
 counts like a certificate of that user, and all of these together count as one here. So the
@@ -1687,10 +1699,10 @@ knows none. To be known gives no rights, only an earlier turn, and there are two
 in which it does not help. Whoever shares the address of a leader, for example behind the same
 proxy, cannot be told apart from it before the end of a handshake. And a leader that comes
 back with a new address is as unknown as everybody else. In a flood from the same address, or
-from thousands of others, its connection then has the same chance as all new ones, which is
-the share of them for which the service has time. It tries that several times before its lease
-ends. On the machine on which this was measured, one in twenty of such leaders did not get
-through in time with 1,500 new connections per second, and a third of them with 5,000.
+from thousands of others, each of its connections then has the same chance as all new ones,
+which is the share of them for which the service has time. But it opens many before its lease
+ends. On the machine on which this was measured, all of these leaders got through in time with
+1,500 new connections per second, 98 of 100 with 5,000, and three of four with 10,000.
 
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that
@@ -1715,11 +1727,10 @@ as often as they want.
 
 At most 1024 connections wait until they are accepted, or fewer if the system does not
 allow that many (`net.core.somaxconn`). If there are more, the system ignores some, and
-their clients try again after a second, which is as long as a leader waits for the answer
-of an agent. The service accepts 64 connections, then the others go on, so the last one in
-the queue waits for 16 steps of handshakes at most. Nobody goes before others in that queue,
-so if new connections come faster than the service can accept them, a leader that has lost
-its connection gets in as rarely as everybody else. On the machine on which this was
+their clients try again after a second. The service accepts 64 connections, then the others
+go on, so the last one in the queue waits for 16 steps of handshakes at most. Nobody goes
+before others in that queue, so if new connections come faster than the service can accept
+them, those of a leader get in as rarely as all others. On the machine on which this was
 measured, that was not the case with 10,000 new connections per second, but with 20,000.
 
 An unproven connection costs about 5 KB. With an unfinished TLS handshake it costs up to
@@ -2566,8 +2577,8 @@ by a single crate: a second one that wants it has to add a row.
 | `flume` | `clock`, `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
 | `hyper` | `http`, `serve`, `login`, `distributed` |
-| `hyper-util` | `serve` |
-| `http-body-util` | `http`, `login` |
+| `hyper-util` | `serve`, `distributed` |
+| `http-body-util` | `http`, `login`, `distributed` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
 | `rustls` | `http`, `serve`, `certs`, `login`, `distributed`, `cli` |

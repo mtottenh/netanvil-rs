@@ -2659,6 +2659,7 @@ dependencies = [
  "axum",
  "flume 0.11.1",
  "futures",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "netanvil-agent",
@@ -2678,12 +2679,14 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "utoipa",
 ]
 

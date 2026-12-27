@@ -360,8 +360,7 @@ impl Cluster {
         };
         let (queue, network) = (queue.clone(), self.network.clone());
         let scheduler = self.world.spawn(async move {
-            let connect =
-                |tls: &Arc<dyn ClientTls>| Ok(InMemory::new(tls.clone(), network.clone()));
+            let connect = |tls: &Arc<dyn ClientTls>| InMemory::new(tls.clone(), network.clone());
             queue.run_scheduler_with(config, connect).await
         });
         Leader { scheduler }

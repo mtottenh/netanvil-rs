@@ -134,8 +134,8 @@ nobody else through protects running tests: strangers cannot do anything here, b
 their connections takes time of the thread that also answers the leader. If a leader has
 lost its connection and does not get through in time, the agent stops the test. A leader
 that comes back from the same address does, while strangers open up to about 10,000
-connections per second. If it has a new address, or shares one with them, a few thousand per
-second can be too many.
+connections per second. If it has a new address, or shares one with them, 5,000 per second can
+be too many.
 
 The agent reads its files again every 10 seconds, also during a test, so a new
 certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each

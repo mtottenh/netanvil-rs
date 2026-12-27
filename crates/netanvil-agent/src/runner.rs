@@ -294,6 +294,14 @@ mod tests {
     /// Memory that a leader makes it use is given back later: that would delay requests.
     #[test]
     fn a_test_is_a_measurement() {
+        // Other tests of this process can have one of their own at any time.
+        let wait_for_none = || {
+            let begun = std::time::Instant::now();
+            while Measurement::is_there() {
+                assert!(begun.elapsed().as_secs() < 30, "one does not end");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
         let config = TestConfig {
             targets: vec!["http://127.0.0.1:9".into()],
             duration: std::time::Duration::from_millis(100),
@@ -305,9 +313,12 @@ mod tests {
         let hooks = Hooks::new().on_drain(move || {
             sender.send(Measurement::is_there()).unwrap();
         });
-        let machine = Machine::this();
-        run_unless_abandoned(&machine, config, load, hooks, |_| !Measurement::is_there());
+        let begin_run = |_: &PreparedTest| {
+            wait_for_none();
+            true
+        };
+        run_unless_abandoned(&Machine::this(), config, load, hooks, begin_run);
         assert_eq!(seen.recv(), Ok(true));
-        assert!(!Measurement::is_there());
+        wait_for_none();
     }
 }

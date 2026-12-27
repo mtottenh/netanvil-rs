@@ -326,10 +326,11 @@ mod tests {
     }
 
     /// The number of the first connection that was open, after how long, and when each of them
-    /// has begun.
+    /// has begun. None of the others may be left then.
     async fn attempts(fate: impl Fn(usize) -> Fate) -> (Result<usize, NotOpen>, u128, Vec<u128>) {
         let begun = Instant::now();
         let begins = RefCell::new(Vec::new());
+        let left = Arc::new(());
         let connect = || {
             let i = begins.borrow().len();
             begins.borrow_mut().push(begun.elapsed().as_millis());
@@ -341,14 +342,21 @@ mod tests {
                 Fate::Unable => (0, Err(io::Error::from_raw_os_error(libc::EMFILE).into())),
                 Fate::Silent => (u64::MAX, Ok(i)),
             };
+            let is_left = left.clone();
             async move {
+                let _is_left = is_left;
                 sleep(Duration::from_millis(after)).await;
                 end
             }
         };
         let more = Semaphore::new(Connector::MORE).into();
         let first = first_open(Connector::PATIENCE, &more, connect).await;
-        (first, begun.elapsed().as_millis(), begins.into_inner())
+        let after = begun.elapsed().as_millis();
+        // This clock only goes on when nothing is left to do.
+        sleep(Duration::from_millis(1)).await;
+        let others = Arc::strong_count(&left) - 1;
+        assert_eq!(others, 0, "nobody needs them any more");
+        (first, after, begins.into_inner())
     }
 
     #[tokio::test(start_paused = true)]

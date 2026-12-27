@@ -47,6 +47,15 @@ impl NotDone {
     }
 }
 
+impl From<LeaderError> for NotDone {
+    fn from(error: LeaderError) -> Self {
+        Self {
+            is_sure: !matches!(error, LeaderError::NoAnswer(_)),
+            why: error.to_string(),
+        }
+    }
+}
+
 impl std::fmt::Display for NotDone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let begin = match self.is_sure {
@@ -180,17 +189,16 @@ impl Leader for Elsewhere {
             Command::Stop => leader.stop(&id, false).await,
             Command::StopNow => leader.stop(&id, true).await,
         };
-        let no_answer = matches!(done, Err(LeaderError::NoAnswer(_)));
+        let done = done.map_err(NotDone::from);
         let mut known = self.known.borrow_mut();
-        if done.is_ok() {
-            known.is_silent = false;
-            known.is_ending |= matches!(command, Command::Stop | Command::StopNow);
+        match &done {
+            Ok(()) => {
+                known.is_silent = false;
+                known.is_ending |= matches!(command, Command::Stop | Command::StopNow);
+            }
+            Err(not_done) => known.is_silent |= !not_done.is_sure,
         }
-        known.is_silent |= no_answer;
-        done.map_err(|e| NotDone {
-            is_sure: !no_answer,
-            why: e.to_string(),
-        })
+        done
     }
 }
 
@@ -601,14 +609,12 @@ pub mod tests {
 
         async fn tell(&self, command: Command) -> Result<(), NotDone> {
             self.told.borrow_mut().push(command);
-            match command {
-                Command::Release => Err(NotDone::for_sure("nobody holds it")),
-                _ if self.is_silent.get() => Err(NotDone {
-                    why: "it sleeps".into(),
-                    is_sure: false,
-                }),
-                _ => Ok(()),
-            }
+            let error = match command {
+                Command::Release => LeaderError::Refused("nobody holds it".into()),
+                _ if self.is_silent.get() => LeaderError::NoAnswer("it sleeps".into()),
+                _ => return Ok(()),
+            };
+            Err(error.into())
         }
     }
 

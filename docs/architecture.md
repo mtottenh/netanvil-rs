@@ -1689,11 +1689,12 @@ A client gets on faster with another connection than by waiting for the first on
 every 250 ms until one of them is through its handshake, and closes the others. It goes on for
 10 seconds at most, and for a leader that wants to reach an agent for 4.75 seconds. However
 many agents do not answer, a leader has at most 32 more connections at the same time than it
-needs. Requests only go out over a connection that is open, so none has to go out twice for
-that. Other programs have to try again by themselves: on the machine on which this was
-measured, every second connection from a new address got through with 1,500 new ones per
-second, and every fifth with 5,000. Whoever comes from a known address hardly notices any of
-this.
+needs. Eleven agents that say nothing have all of these after 750 ms, and until they are given
+up, another one that is only busy gets a single connection. Requests only go out over a
+connection that is open, so none has to go out twice for that. Other programs have to try
+again by themselves: on the machine on which this was measured, every second connection from a
+new address got through with 1,500 new ones per second, and every fifth with 5,000. Whoever
+comes from a known address hardly notices any of this.
 
 The service remembers 1024 addresses, for each certificate the last 32. A successful login
 counts like a certificate of that user, and all of these together count as one here. So the

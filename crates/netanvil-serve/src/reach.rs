@@ -326,10 +326,11 @@ mod tests {
     }
 
     /// The number of the first connection that was open, after how long, and when each of them
-    /// has begun.
+    /// has begun. None of the others may be left then.
     async fn attempts(fate: impl Fn(usize) -> Fate) -> (Result<usize, NotOpen>, u128, Vec<u128>) {
         let begun = Instant::now();
         let begins = RefCell::new(Vec::new());
+        let left = Arc::new(());
         let connect = || {
             let i = begins.borrow().len();
             begins.borrow_mut().push(begun.elapsed().as_millis());
@@ -341,14 +342,21 @@ mod tests {
                 Fate::Unable => (0, Err(io::Error::from_raw_os_error(libc::EMFILE).into())),
                 Fate::Silent => (u64::MAX, Ok(i)),
             };
+            let is_left = left.clone();
             async move {
+                let _is_left = is_left;
                 sleep(Duration::from_millis(after)).await;
                 end
             }
         };
         let more = Semaphore::new(Connector::MORE).into();
         let first = first_open(Connector::PATIENCE, &more, connect).await;
-        (first, begun.elapsed().as_millis(), begins.into_inner())
+        let after = begun.elapsed().as_millis();
+        // This clock only goes on when nothing is left to do.
+        sleep(Duration::from_millis(1)).await;
+        let others = Arc::strong_count(&left) - 1;
+        assert_eq!(others, 0, "nobody needs them any more");
+        (first, after, begins.into_inner())
     }
 
     #[tokio::test(start_paused = true)]
@@ -383,9 +391,11 @@ mod tests {
         }
 
         let every = |pauses| Vec::from_iter((0..pauses).map(|i| i * 250));
-        let (first, after, begins) = attempts(|_| Closed(1)).await;
+        let (first, after, mut begins) = attempts(|_| Closed(1)).await;
         assert!(matches!(first, Err(NotOpen::Closed(_))), "{first:?}");
-        assert_eq!((after, begins), (10_000, every(41)));
+        // One more pause is over at the same moment as the patience.
+        begins.retain(|begin| *begin < after);
+        assert_eq!((after, begins), (10_000, every(40)));
         // They take all places.
         let (first, after, begins) = attempts(|_| Silent).await;
         assert!(matches!(
@@ -410,7 +420,8 @@ mod tests {
         let held_up = async {
             tokio::task::yield_now().await;
             advance(4 * Connector::PAUSE).await;
-            sleep(Connector::PAUSE).await;
+            // Long enough for one more, and not for two.
+            sleep(Connector::PAUSE * 3 / 2).await;
         };
         tokio::select! {
             first = first_open(Connector::PATIENCE, &more, connect) => panic!("{first:?}"),
@@ -464,12 +475,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_silent_fleet_gets_few_more_connections() {
         let more = Semaphore::new(Connector::MORE).into();
+        let three_pauses = Duration::from_millis(900);
         for _ in 0..3 {
-            let most = at_the_same_time(&more, 100, Duration::from_secs(1)).await;
+            let most = at_the_same_time(&more, 100, three_pauses).await;
             assert_eq!(most, 100 + Connector::MORE);
         }
-        // There are three pauses in this time.
-        let most = at_the_same_time(&more, 2, Duration::from_secs(1)).await;
+        let most = at_the_same_time(&more, 2, three_pauses).await;
         assert_eq!(most, 2 * 4);
         let most = at_the_same_time(&more, 1000, Duration::from_secs(60)).await;
         assert_eq!(most, 1000 + Connector::MORE);

@@ -682,9 +682,14 @@ These no longer compile:
 - A `HttpRequestSpec { .. }` without `shared_headers` needs `..Default::default()`.
 - `HttpRequestSpec` is not `Send` any more. Send what you need of it to another
   thread, not the whole.
-- `TimingBreakdown` has a new field `connection_wait`. An executor of your own that
-  makes requests wait for a connection should set it. `total` still contains it, and
-  `service_time()` does not.
+- `TimingBreakdown` has the new fields `connection_wait` and `fast_open`, and
+  `..Default::default()` sets both to nothing. An executor of your own that makes requests
+  wait for a connection should set `connection_wait`. `total` still contains it, and
+  `service_time()` does not. `fast_open` is `None` unless your executor opens connections
+  with TCP Fast Open.
+- `ExecutionResult` has a new field `bytes_received`, from which the received bytes are
+  counted. An executor of your own has to set it to all that arrived, with what the
+  protocol adds. `response_size` is what plugins and the event log see.
 - `TestSpec` and the types for its rate are gone. `TestConfig` has the same options, and
   its fields have the names from the table [above](#configurations-and-submitted-tests).
   `TestQueue::enqueue` takes a `TestConfig`, and `enqueue_config` is `enqueue_own`.

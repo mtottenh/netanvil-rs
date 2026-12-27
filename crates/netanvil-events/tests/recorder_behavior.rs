@@ -412,7 +412,7 @@ fn sampling_reduces_output_rows() {
     // With 10% sampling of 10K records, expect ~1000 rows.
     // Allow wide tolerance for randomness: 500-2000.
     assert!(
-        rows >= 500 && rows <= 2000,
+        (500..=2000).contains(&rows),
         "expected ~1000 sampled rows, got {rows}"
     );
 }

@@ -194,7 +194,8 @@ impl std::iter::Sum for ConnectionUse {
 
 /// Protocol-level packet counter deltas for a metrics window.
 ///
-/// Returned by [`PacketCounterSource::take_packet_deltas()`] for protocols
+/// Returned by [`PacketCounterSource::take_packet_deltas()`](crate::PacketCounterSource::take_packet_deltas)
+/// for protocols
 /// that track packet-level statistics (UDP loss, TCP retransmits, etc.).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

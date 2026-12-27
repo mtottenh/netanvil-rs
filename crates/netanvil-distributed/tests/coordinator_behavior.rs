@@ -258,7 +258,7 @@ impl Fake {
 
     /// The rate at which it sends at a time.
     fn rate_at(&self, time: Instant) -> f64 {
-        if self.end().map_or(true, |end| time >= end) {
+        if self.end().is_none_or(|end| time >= end) {
             return 0.0;
         }
         let rate = self.rates.iter().rev().find(|(from, _)| *from <= time);
@@ -860,7 +860,7 @@ async fn steps_take_effect_at_their_time() {
         let a = cluster.get("a");
         let mut changes: Vec<(f64, f64)> = Vec::new();
         for (at, rps) in &a.rates {
-            if changes.last().map_or(true, |(_, last)| last != rps) {
+            if changes.last().is_none_or(|(_, last)| last != rps) {
                 let at = at.duration_since(a.started.unwrap());
                 changes.push((at.as_secs_f64(), *rps));
             }

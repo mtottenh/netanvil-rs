@@ -62,7 +62,7 @@ impl KnownGoodRate {
             return None;
         }
         let proven = self.streak.iter().map(|s| s.1).fold(f64::MAX, f64::min);
-        if self.rate.map_or(true, |known| proven >= known) {
+        if self.rate.is_none_or(|known| proven >= known) {
             self.rate = Some(proven);
             self.proven_at = now;
         }

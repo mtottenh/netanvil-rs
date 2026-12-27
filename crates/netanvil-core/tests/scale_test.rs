@@ -154,8 +154,7 @@ fn scale_characterization() {
     // Find the ceiling: highest rate where ratio > 0.7
     let ceiling = results
         .iter()
-        .filter(|r| r.ratio > 0.7)
-        .last()
+        .rfind(|r| r.ratio > 0.7)
         .map(|r| r.target_rps)
         .unwrap_or(0.0);
     eprintln!("  Estimated single-core ceiling: ~{ceiling:.0} RPS (ratio > 0.7)");

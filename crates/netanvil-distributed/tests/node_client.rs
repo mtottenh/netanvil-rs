@@ -597,7 +597,11 @@ fn a_connection_that_breaks_is_explained() {
                 agent.write_tls(&mut stream).unwrap();
             }
             // The request may come with the end of the handshake.
-            agent.read_tls(&mut (&stream).take(1)).unwrap();
+            if agent.read_tls(&mut (&stream).take(1)).unwrap() == 0 {
+                // A further connection, which a leader opens if the first takes long,
+                // and closes again when it has one.
+                return;
+            }
             agent.process_new_packets().unwrap();
         }
         leave_unread(&stream);

@@ -1,14 +1,12 @@
 //! What an agent accepts, and that it runs a configuration the same way as
 //! the runner does when the CLI calls it.
 
+mod running;
+
 use std::time::{Duration, Instant};
 
-use netanvil_agent::AgentServer;
-use netanvil_certs::testing;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_runner::Hooks;
-use netanvil_serve::{ClientTls, Kind};
-use netanvil_test_servers::json;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
@@ -17,107 +15,8 @@ use netanvil_types::{
     ProtocolConfig, RateConfig, RedisProtocolConfig, SetpointConstraintConfig, TcpFraming,
     TcpProtocolConfig, TestConfig, UdpProtocolConfig,
 };
-use serde_json::{json, Value};
-
-fn new_server(cores: usize) -> AgentServer {
-    AgentServer::new("127.0.0.1:0", cores, None, testing::access(Kind::Agent)).unwrap()
-}
-
-struct Agent {
-    url: String,
-    client: reqwest::blocking::Client,
-}
-
-impl Agent {
-    fn start() -> Self {
-        Self::serve(new_server(1))
-    }
-
-    fn serve(server: AgentServer) -> Self {
-        Self::serve_after(|| (), server)
-    }
-
-    /// Call `first` on the thread of the agent.
-    fn serve_after(first: impl FnOnce() + Send + 'static, server: AgentServer) -> Self {
-        let url = format!("https://{}", server.local_addr().unwrap());
-        std::thread::spawn(move || {
-            first();
-            server.run()
-        });
-        let certificate = testing::client(Kind::Leader, Kind::Agent);
-        let client = reqwest::blocking::Client::builder()
-            .use_preconfigured_tls((*certificate.config()).clone())
-            .no_proxy()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap();
-        Self { url, client }
-    }
-
-    fn get(&self, path: &str) -> Value {
-        let reply = self.client.get(format!("{}{path}", self.url)).send();
-        json::read(reply.unwrap().text().unwrap()).unwrap()
-    }
-
-    /// The status and the error message, if any.
-    fn send(&self, method: &str, path: &str, body: &impl serde::Serialize) -> (u16, String) {
-        let reply = self
-            .client
-            .request(method.parse().unwrap(), format!("{}{path}", self.url))
-            .json(body)
-            .send()
-            .unwrap();
-        let status = reply.status().as_u16();
-        let body: Value = json::read(reply.text().unwrap()).unwrap();
-        (status, body["error"].as_str().unwrap_or("").into())
-    }
-
-    fn start_test(&self, config: &TestConfig) -> (u16, String) {
-        self.send("POST", "/test/start", config)
-    }
-
-    fn is_idle(&self) -> bool {
-        self.get("/info")["state"]
-            .as_str()
-            .unwrap()
-            .eq_ignore_ascii_case("idle")
-    }
-
-    /// Wait for the running test to end and return its result.
-    fn finish(&self) -> Value {
-        wait_until("the test ends", || self.is_idle());
-        self.get("/test/result")
-    }
-}
-
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn config(scheme: &str, server: &Recording, protocol: ProtocolConfig) -> TestConfig {
-    TestConfig {
-        targets: vec![format!("{scheme}://{}", server.addr)],
-        duration: Duration::from_secs(1),
-        // Slow enough that requests do not overlap on a busy machine.
-        rate: RateConfig::Static { rps: 10.0 },
-        cores: 1,
-        control_interval: Duration::from_secs(1),
-        protocol,
-        ..Default::default()
-    }
-}
-
-fn lua(source: &str) -> Option<PluginConfig> {
-    Some(PluginConfig {
-        plugin_type: PluginType::Lua,
-        source: source.into(),
-        limits: Default::default(),
-    })
-}
+use running::{config, lua, new_server, wait_until, Agent};
+use serde_json::json;
 
 #[test]
 fn an_agent_sends_what_the_cli_sends() {
@@ -471,136 +370,6 @@ fn lost_datagrams_time_out_without_a_configured_timeout() {
     assert_eq!(agent.start_test(&test).0, 200);
     let result = agent.finish();
     assert_eq!(result["timeouts"], 5, "{result}");
-}
-
-/// A test whose plugin takes `seconds` of CPU time to load.
-fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
-    let script = format!(
-        "local start = os.clock()
-        while os.clock() - start < {seconds} do end
-        function generate(ctx) return {{ url = 'http://{}/' }} end",
-        server.addr
-    );
-    TestConfig {
-        plugin: lua(&script),
-        ..config("http", server, ProtocolConfig::default())
-    }
-}
-
-/// A test whose plugin takes `seconds` of wall clock time to load, or up to one
-/// second less, however busy the machine is.
-fn slow_to_load(server: &Recording, seconds: u64) -> TestConfig {
-    let script = format!(
-        "local start = os.time()
-        while os.time() - start < {seconds} do end
-        function generate(ctx) return {{ url = 'http://{}/' }} end",
-        server.addr
-    );
-    let mut plugin = lua(&script).unwrap();
-    // The longest that an agent allows.
-    plugin.limits.load_timeout = Duration::from_millis(30_000);
-    TestConfig {
-        plugin: Some(plugin),
-        ..config("http", server, ProtocolConfig::default())
-    }
-}
-
-/// The agent has to answer its leader whatever the plugins do.
-#[test]
-#[cfg(target_os = "linux")]
-fn the_agent_has_more_priority_than_a_plugin_that_loads() {
-    // The nice value of a thread of this process.
-    let nice = |stat: &std::path::Path| -> Option<i32> {
-        let stat = std::fs::read_to_string(stat).ok()?;
-        stat.rsplit_once(") ")?.1.split(' ').nth(16)?.parse().ok()
-    };
-    let ordinary = nice("/proc/thread-self/stat".as_ref()).unwrap();
-    let (task_tx, task_rx) = flume::bounded(1);
-    let tell_task = move || {
-        let task = std::fs::read_link("/proc/thread-self").unwrap();
-        task_tx.send(task).unwrap();
-    };
-    let agent = Agent::serve_after(tell_task, new_server(1));
-    let target = recording::http();
-    std::thread::scope(|scope| {
-        scope.spawn(|| agent.start_test(&slow_to_load(&target, 4)));
-        wait_until("the test is loading", || !agent.is_idle());
-        // Several tests of this process may load a plugin at the same time.
-        let mut loading = Vec::new();
-        wait_until("the plugin is loading", || {
-            loading.clear();
-            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
-                let name = std::fs::read_to_string(task.path().join("comm"));
-                if name.is_ok_and(|name| "netanvil-agent-test".starts_with(name.trim())) {
-                    loading.extend(nice(&task.path().join("stat")));
-                }
-            }
-            loading.contains(&ordinary)
-        });
-        let task = std::path::Path::new("/proc").join(task_rx.recv().unwrap());
-        let of_agent = nice(&task.join("stat")).unwrap();
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let rights = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
-        let rights = u64::from_str_radix(rights.unwrap().trim(), 16).unwrap();
-        const CAP_SYS_NICE: u64 = 1 << 23;
-        if rights & CAP_SYS_NICE != 0 {
-            assert!(of_agent < ordinary, "{of_agent}, {ordinary}");
-        } else {
-            eprintln!("no right to raise the priority");
-        }
-        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
-    });
-}
-
-/// One thread that is still loading for an abandoned test is tolerated. With
-/// two, the next test of a leader waits until one has ended.
-#[test]
-fn a_new_test_waits_for_the_threads_of_abandoned_ones() {
-    let agent = Agent::start();
-    let target = recording::http();
-    let slow = slow_to_load(&target, 4);
-    let next = recording::http();
-    let next = config("http", &next, ProtocolConfig::default());
-    let request = PrepareRequest {
-        protocol_version: PROTOCOL_VERSION,
-        release: RELEASE.into(),
-        test: TestRef {
-            test_id: "test".into(),
-            leader_id: "leader".into(),
-        },
-        lease_ms: 5000,
-        planned_load: next.planned_load(),
-        config: next,
-    };
-    std::thread::scope(|scope| {
-        for _ in 0..2 {
-            // Answered only when the loading is over.
-            scope.spawn(|| agent.start_test(&slow));
-            wait_until("the test is loading", || !agent.is_idle());
-            assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
-        }
-        let reply = agent.send("POST", "/cluster/prepare", &request);
-        assert_eq!(reply, (200, "".into()));
-    });
-    assert!(target.requests().is_empty());
-}
-
-#[test]
-fn a_test_whose_client_went_away_never_runs() {
-    let agent = Agent::start();
-    let target = recording::http();
-    let impatient = agent
-        .client
-        .post(format!("{}/test/start", agent.url))
-        .timeout(Duration::from_millis(300))
-        .json(&slow_plugin(&target, 1.5))
-        .send();
-    assert!(impatient.unwrap_err().is_timeout());
-    wait_until("the agent notices", || agent.is_idle());
-    // Longer than the rest of the loading.
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(agent.is_idle());
-    assert!(target.requests().is_empty());
 }
 
 /// Nobody would notice that the requests still go to the old ones.

@@ -171,14 +171,14 @@ impl Threads {
 
     /// The next interval begins now. The threads should be there already.
     pub fn begin(&mut self) {
-        self.begin_at(Instant::now());
+        self.begin_at(Instant::now);
     }
 
-    fn begin_at(&mut self, now: Instant) {
+    fn begin_at(&mut self, clock: impl Fn() -> Instant) {
         // So that there is something to compare with.
-        let _ = self.programs.since_last_at(now);
+        let _ = self.programs.since_last_at(clock());
         // There can be more threads than are known.
-        let totals = self.totals(now, self.ids.len());
+        let totals = self.totals(&clock, self.ids.len());
         self.before = Some(Before {
             has_programs: true,
             ..totals
@@ -192,25 +192,32 @@ impl Threads {
     /// the CPU of a thread is only looked up if that is a lot, or if somebody looks
     /// `closely`.
     pub fn look(&mut self, interval: &Interval, closely: bool) -> Vec<Thread> {
-        self.look_at(Instant::now(), interval, closely)
+        self.look_at(Instant::now, interval, closely)
     }
 
-    fn totals(&mut self, now: Instant, workers: usize) -> Before {
+    fn totals(&mut self, clock: impl Fn() -> Instant, workers: usize) -> Before {
         self.find(workers);
         Before {
-            at: now,
             cpus: self.kernel.cpu_times().unwrap_or_default(),
             threads: self.times(),
             throttled: (self.throttled)(),
             has_programs: false,
+            // After the reading: on a busy machine, this thread can have to wait
+            // for a CPU for a long time before it gets to it.
+            at: clock(),
         }
     }
 
-    fn look_at(&mut self, now: Instant, interval: &Interval, closely: bool) -> Vec<Thread> {
+    fn look_at(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        interval: &Interval,
+        closely: bool,
+    ) -> Vec<Thread> {
         let workers = interval.workers.len();
         let at_first = interval.is_first.then(InFlight::default);
         self.in_flight.resize(workers, at_first);
-        let totals = self.totals(now, workers);
+        let totals = self.totals(&clock, workers);
         let before = self.before.replace(totals);
         let after = self.before.as_ref().expect("it has just been set");
         let roles = (0..workers).map(|worker| Role::Worker(worker as u16));
@@ -236,7 +243,7 @@ impl Threads {
         let is_crowded = threads.iter().filter_map(seen).any(|part| part > NOISE);
         // The first time to have something to compare with later.
         if closely || is_crowded || before.is_none() {
-            let uses = self.programs.since_last_at(now).ok().flatten();
+            let uses = self.programs.since_last_at(clock()).ok().flatten();
             // They may have been looked at long before the last interval.
             let uses = uses.filter(|_| before.is_some_and(|before| before.has_programs));
             for (role, cpus, seen) in &mut threads {
@@ -539,8 +546,8 @@ mod tests {
     use netanvil_topology::testing::{cpus, Machine};
     use netanvil_types::Counts;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     /// A machine with four CPUs, two per core, on which a test with two workers runs.
     /// Everything on it is counted in hundredths of a second.
@@ -627,7 +634,8 @@ mod tests {
         }
 
         fn look(&mut self, interval: &Interval) -> [Thread; 3] {
-            let threads = self.threads.look_at(self.now, interval, false);
+            let now = self.now;
+            let threads = self.threads.look_at(|| now, interval, false);
             threads.try_into().unwrap()
         }
     }
@@ -675,6 +683,32 @@ mod tests {
 
     fn is_about(value: f64, expected: f64) -> bool {
         (value - expected).abs() < 0.011
+    }
+
+    /// Whoever looks may have to wait for a CPU on the way to what it reads.
+    #[test]
+    fn a_reading_that_was_held_up_counts_from_when_it_was_done() {
+        let mut lab = Lab::new();
+        let second = Duration::from_secs(1);
+        let now = Arc::new(Mutex::new(lab.now));
+        let clock = {
+            let now = now.clone();
+            move || *now.lock().unwrap()
+        };
+        // Only the first reading takes a second.
+        let (time, held_up) = (now.clone(), AtomicBool::new(true));
+        lab.threads.throttled = Box::new(move || {
+            if held_up.swap(false, Ordering::Relaxed) {
+                *time.lock().unwrap() += second;
+            }
+            None
+        });
+        lab.threads.begin_at(&clock);
+        *now.lock().unwrap() += second;
+        lab.thread(WORKERS[1], "netanvil-io-1", 2, 3, 41, 0);
+        let threads = lab.threads.look_at(&clock, &on_time(), false);
+        let works = threads[2].time.unwrap().works;
+        assert!(is_about(works, 0.4), "{works}");
     }
 
     #[test]
@@ -931,7 +965,8 @@ mod tests {
         lab.pass([[100, 0, 0]; 4]);
         lab.thread(WORKERS[0], "netanvil-io-0", 2, 2, 500, 90);
         lab.program("91", "postgres", 2, 300);
-        lab.threads.begin_at(lab.now);
+        let now = lab.now;
+        lab.threads.begin_at(|| now);
         lab.pass([[100, 0, 0], [100, 0, 0], [20, 0, 0], [100, 0, 0]]);
         lab.thread(WORKERS[0], "netanvil-io-0", 2, 2, 560, 90);
         lab.program("91", "postgres", 2, 320);
@@ -957,7 +992,8 @@ mod tests {
         let next = |lab: &mut Lab, ran, closely| {
             lab.pass([[100, 0, 0], [100, 0, 0], [99, 0, 0], [100, 0, 0]]);
             lab.program("91", "tiny", 2, ran);
-            let threads = lab.threads.look_at(lab.now, &on_time(), closely);
+            let now = lab.now;
+            let threads = lab.threads.look_at(|| now, &on_time(), closely);
             threads[1].others.clone().unwrap().users
         };
         // The CPUs are as good as free.

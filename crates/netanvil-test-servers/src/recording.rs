@@ -10,11 +10,14 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Every request with the time of its arrival.
+type Requests = Arc<Mutex<Vec<(Instant, Vec<u8>)>>>;
+
 /// A running server and the requests it has seen, in order of arrival.
 #[derive(Clone)]
 pub struct Recording {
     pub addr: SocketAddr,
-    requests: Arc<Mutex<Vec<(Instant, Vec<u8>)>>>,
+    requests: Requests,
     connections: Arc<AtomicUsize>,
 }
 

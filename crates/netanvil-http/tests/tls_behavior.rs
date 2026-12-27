@@ -8,10 +8,13 @@
 //! - Cipher suite filtering
 //! - Server verification control
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::ring;
 use netanvil_http::{build_tls_config, HttpConfig, HttpExecutor};
 use netanvil_types::config::{HttpVersion, TlsClientConfig};
 use netanvil_types::{ExecutionError, HttpRequestSpec, RequestContext, RequestExecutor};
@@ -110,6 +113,12 @@ fn write_cert_files(certs: &TestCerts) -> TempCertFiles {
 // HTTPS test server (tokio + tokio-rustls + axum)
 // ---------------------------------------------------------------------------
 
+fn server_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
+    rustls::ServerConfig::builder_with_provider(ring())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+}
+
 fn start_https_server(
     certs: &TestCerts,
     require_client_cert: bool,
@@ -125,9 +134,6 @@ fn start_https_server(
         rt.block_on(async {
             use axum::routing::get;
             use tokio::net::TcpListener;
-
-            // Install ring crypto provider for server-side rustls
-            let _ = rustls::crypto::ring::default_provider().install_default();
 
             // Build rustls ServerConfig
             let server_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
@@ -145,15 +151,18 @@ fn start_https_server(
                         .collect::<Result<Vec<_>, _>>()
                         .unwrap();
                 root_store.add_parsable_certificates(ca_certs);
-                let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-                    .build()
-                    .unwrap();
-                rustls::ServerConfig::builder()
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(root_store),
+                    ring(),
+                )
+                .build()
+                .unwrap();
+                server_builder()
                     .with_client_cert_verifier(verifier)
                     .with_single_cert(server_certs, server_key)
                     .unwrap()
             } else {
-                rustls::ServerConfig::builder()
+                server_builder()
                     .with_no_client_auth()
                     .with_single_cert(server_certs, server_key)
                     .unwrap()

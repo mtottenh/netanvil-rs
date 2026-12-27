@@ -9,9 +9,9 @@
 //! # Modules
 //!
 //! - [`resp`] -- RESP wire format encoder/decoder.
-//! - [`executor`] -- [`RedisExecutor`] implementing [`RequestExecutor`].
-//! - [`generator`] -- [`SimpleRedisGenerator`] implementing [`RequestGenerator`].
-//! - [`transformer`] -- [`RedisNoopTransformer`] implementing [`RequestTransformer`].
+//! - [`executor`] -- [`RedisExecutor`] implementing [`RequestExecutor`](netanvil_types::RequestExecutor).
+//! - [`generator`] -- [`SimpleRedisGenerator`] implementing [`RequestGenerator`](netanvil_types::RequestGenerator).
+//! - [`transformer`] -- [`RedisNoopTransformer`] implementing [`RequestTransformer`](netanvil_types::RequestTransformer).
 
 // What time it is and every wait come from netanvil-clock, so that tests can put
 // the threads of this crate on a simulated clock. clippy.toml lists the calls.

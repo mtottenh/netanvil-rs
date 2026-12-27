@@ -280,6 +280,15 @@ pub fn hello_server(tls: Option<rustls::ServerConfig>) -> HyperServer {
     hyper_server(tls, |_| async { Response::new(full("hello")) })
 }
 
+/// The crypto provider of the product.
+pub fn ring() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(
+        deprecated,
+        reason = "it lacks post-quantum key exchange, which targets are not offered"
+    )]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// A CA and a certificate for `localhost` and 127.0.0.1 issued by it.
 pub struct Certs {
     pub ca: String,
@@ -313,8 +322,7 @@ impl Certs {
     }
 
     pub fn server(&self, alpn: &[&str]) -> rustls::ServerConfig {
-        let provider = rustls::crypto::ring::default_provider();
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        let mut config = rustls::ServerConfig::builder_with_provider(ring())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

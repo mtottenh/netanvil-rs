@@ -67,54 +67,6 @@ impl RequestExecutor for MockExecutor {
 }
 
 // ---------------------------------------------------------------------------
-// Stateful generator that captures response statuses via on_response
-// ---------------------------------------------------------------------------
-
-struct ResponseCapturingGenerator {
-    targets: Vec<String>,
-    /// Statuses received via on_response callbacks.
-    captured_statuses: Vec<u16>,
-    /// Total on_response calls received.
-    callback_count: usize,
-}
-
-impl ResponseCapturingGenerator {
-    fn new(targets: Vec<String>) -> Self {
-        Self {
-            targets,
-            captured_statuses: Vec::new(),
-            callback_count: 0,
-        }
-    }
-}
-
-impl RequestGenerator for ResponseCapturingGenerator {
-    type Spec = HttpRequestSpec;
-
-    fn generate(
-        &mut self,
-        _ctx: &RequestContext,
-    ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
-        Ok(HttpRequestSpec {
-            method: http::Method::GET,
-            url: self.targets.first().cloned().unwrap_or_default(),
-            ..Default::default()
-        })
-    }
-
-    fn on_response(&mut self, result: &ExecutionResult) {
-        self.callback_count += 1;
-        if let Some(status) = result.status {
-            self.captured_statuses.push(status);
-        }
-    }
-
-    fn wants_responses(&self) -> bool {
-        true
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Generator that does NOT want responses (verifies zero overhead)
 // ---------------------------------------------------------------------------
 

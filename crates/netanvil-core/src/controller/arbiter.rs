@@ -397,7 +397,7 @@ impl Arbiter {
             || self
                 .constraints
                 .get(slot)
-                .map_or(true, |c| c.class() == ConstraintClass::Catastrophic);
+                .is_none_or(|c| c.class() == ConstraintClass::Catastrophic);
         match self.known_good.floor() {
             Some(floor) if !catastrophic && target < floor => {
                 let was_floored = self.backoff.as_ref().is_some_and(|b| b.floored);
@@ -628,7 +628,7 @@ impl Arbiter {
         let mut consider_cut = |this: &mut Self, slot: usize, factor: f64| {
             if this.may_cut(slot, severities[slot], momentary[slot], now) {
                 let (target, floored) = this.cut_target(slot, factor, severities[slot]);
-                if cut.map_or(true, |(lowest, ..)| target < lowest) {
+                if cut.is_none_or(|(lowest, ..)| target < lowest) {
                     cut = Some((target, slot, floored));
                 }
                 target
@@ -655,7 +655,7 @@ impl Arbiter {
             };
             desired[slot] = Some(wanted);
             // Among equal requests, name the one that is most violated.
-            let more_severe = binding.map_or(true, |b: usize| severities[slot] > severities[b]);
+            let more_severe = binding.is_none_or(|b: usize| severities[slot] > severities[b]);
             if wanted < rate || (wanted == rate && more_severe) {
                 rate = wanted;
                 binding = Some(slot);

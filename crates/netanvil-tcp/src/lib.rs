@@ -8,9 +8,9 @@
 //!
 //! - [`spec`] -- [`TcpRequestSpec`], [`TcpTestMode`], and [`TcpFraming`] types.
 //! - [`framing`] -- Encode/decode helpers for each framing mode.
-//! - [`executor`] -- [`TcpExecutor`] implementing [`RequestExecutor`].
-//! - [`generator`] -- [`SimpleTcpGenerator`] implementing [`RequestGenerator`].
-//! - [`transformer`] -- [`TcpNoopTransformer`] implementing [`RequestTransformer`].
+//! - [`executor`] -- [`TcpExecutor`] implementing [`RequestExecutor`](netanvil_types::RequestExecutor).
+//! - [`generator`] -- [`SimpleTcpGenerator`] implementing [`RequestGenerator`](netanvil_types::RequestGenerator).
+//! - [`transformer`] -- [`TcpNoopTransformer`] implementing [`RequestTransformer`](netanvil_types::RequestTransformer).
 //! - [`protocol`] -- Test server protocol header encode/decode.
 
 // What time it is and every wait come from netanvil-clock, so that tests can put

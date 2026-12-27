@@ -124,8 +124,8 @@ impl ArrowEventRecorder {
         anchor: TimeAnchor,
         writer: &EventWriter,
     ) -> std::io::Result<Self> {
-        let file = FileHandle::new(disk, &schema.arrow_schema, writer)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let file =
+            FileHandle::new(disk, &schema.arrow_schema, writer).map_err(std::io::Error::other)?;
 
         let bs = schema.batch_size;
 
@@ -243,15 +243,15 @@ impl ArrowEventRecorder {
         let mut header_builders = self.header_builders.borrow_mut();
         let mut constant_builders = self.constant_builders.borrow_mut();
 
-        let mut columns: Vec<Arc<dyn arrow_array::Array>> = Vec::new();
-
         // Common columns (must match schema field order)
-        columns.push(Arc::new(common.request_id.finish()));
-        columns.push(Arc::new(common.core_id.finish()));
-        columns.push(Arc::new(common.timestamp_us.finish()));
-        columns.push(Arc::new(common.status.finish()));
-        columns.push(Arc::new(common.protocol.finish()));
-        columns.push(Arc::new(common.warmup.finish()));
+        let mut columns: Vec<Arc<dyn arrow_array::Array>> = vec![
+            Arc::new(common.request_id.finish()),
+            Arc::new(common.core_id.finish()),
+            Arc::new(common.timestamp_us.finish()),
+            Arc::new(common.status.finish()),
+            Arc::new(common.protocol.finish()),
+            Arc::new(common.warmup.finish()),
+        ];
 
         // Coordinated omission
         if let Some(ref mut b) = optional.intended_us {

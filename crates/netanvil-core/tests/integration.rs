@@ -17,11 +17,14 @@ use netanvil_types::{HttpProtocolConfig, ProtocolConfig, RateConfig, TestConfig}
 // Test server
 // ---------------------------------------------------------------------------
 
+/// Method, path and selected headers of a request.
+type Meta = (String, String, Vec<(String, String)>);
+
 #[derive(Clone)]
 struct ServerState {
     request_count: Arc<AtomicU64>,
     /// Collects (method, path, selected_headers) from requests to /echo-meta
-    captured_meta: Arc<Mutex<Vec<(String, String, Vec<(String, String)>)>>>,
+    captured_meta: Arc<Mutex<Vec<Meta>>>,
 }
 
 struct TestServer {
@@ -35,7 +38,7 @@ impl TestServer {
         self.state.request_count.load(Ordering::Relaxed)
     }
 
-    fn captured_meta(&self) -> Vec<(String, String, Vec<(String, String)>)> {
+    fn captured_meta(&self) -> Vec<Meta> {
         self.state.captured_meta.lock().unwrap().clone()
     }
 }

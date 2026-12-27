@@ -105,7 +105,7 @@ impl TimerStats {
     /// worker gets, that depends on when it was due and not on when that was
     /// decided.
     fn part(&self, due: Instant) -> usize {
-        usize::from(self.measure_from.get().map_or(true, |&from| due >= from))
+        usize::from(self.measure_from.get().is_none_or(|&from| due >= from))
     }
 
     /// Count requests that were due at this time and handed to this worker. Like
@@ -269,7 +269,7 @@ impl SendPermit {
 
     fn counts(&self, intended_time: Instant) -> bool {
         let from = self.budget.counted_from.get();
-        from.map_or(true, |from| intended_time >= *from)
+        from.is_none_or(|from| intended_time >= *from)
     }
 
     /// Use the permission for one request. Only the timer thread does that.

@@ -11,7 +11,7 @@ use common::*;
 use netanvil_http::{build_tls_config, HttpConfig, HttpExecutor, HttpExecutorFactory};
 use netanvil_types::{ExecutionError, ExecutionResult, HttpVersion, TlsClientConfig};
 use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
-use rustls::crypto::SupportedKxGroup;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::server::Acceptor;
 use rustls::{ClientConnection, HandshakeKind, NamedGroup};
 
@@ -218,8 +218,7 @@ fn key_exchange(
     cipher_list: Option<&str>,
 ) -> KeyExchange {
     let certs = Certs::new();
-    #[allow(deprecated, reason = "no post-quantum key exchange is needed here")]
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = CryptoProvider::clone(&ring());
     provider.kx_groups = groups.to_vec();
     let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[version])

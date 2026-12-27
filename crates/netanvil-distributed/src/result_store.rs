@@ -253,7 +253,7 @@ fn remove_leftovers(dir: &Path) -> std::io::Result<()> {
 impl ResultStore {
     /// Open or create a result store at the given directory. A file in it that
     /// cannot be read is reported and left alone. If only the settings of a test cannot be
-    /// read, the rest is there, and the test has [ended](without_settings).
+    /// read, the rest is there, and the test has ended.
     pub fn open(dir: impl Into<PathBuf>, max_results: usize) -> std::io::Result<Self> {
         let dir = dir.into();
         let mut new = fs::DirBuilder::new();

@@ -57,7 +57,7 @@ pub struct KnownAgent<'a> {
     pub unknown_uses: u64,
 }
 
-/// To be added to what a leader [writes](write) about a test.
+/// To be added to what a leader [writes](write()) about a test.
 pub fn write_agents(agents: &[KnownAgent]) -> String {
     let mut out = Writer {
         text: String::new(),

@@ -365,7 +365,7 @@ fn a_sparse_signal_is_integrated_over_its_gaps() {
             1.0,
         );
         sim.run(210.0, |t, rate, dt| {
-            let value = ((t as u64 + 1) % every == 0).then_some(110.0);
+            let value = (t as u64 + 1).is_multiple_of(every).then_some(110.0);
             with_signal(rate, dt, value)
         });
         let change = (sim.rate() / 1000.0).ln();

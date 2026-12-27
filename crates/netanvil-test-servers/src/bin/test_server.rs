@@ -4,7 +4,7 @@
 //!
 //! 1. **Subcommands**: `netanvil-test-server tcp --port 9000 --workers 4`
 //! 2. **Symlinks** (busybox pattern): create symlinks named `netanvil-tcp-echo`,
-//!    `netanvil-udp-echo`, `netanvil-dns-echo` → the binary detects argv[0] and
+//!    `netanvil-udp-echo`, `netanvil-dns-echo` → the binary detects `argv[0]` and
 //!    behaves as the corresponding single-protocol server.
 //! 3. **Multi-protocol**: `netanvil-test-server multi --tcp-port 9000 --udp-port 9001`
 

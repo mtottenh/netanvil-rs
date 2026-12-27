@@ -1,7 +1,7 @@
 //! Logging in at a leader.
 
+use std::error::Error;
 use std::fmt;
-use std::future::Future;
 use std::io;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
@@ -10,17 +10,14 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper::{header, Request, StatusCode};
-use hyper_util::rt::TokioIo;
 use netanvil_certs::{Address, Details, Lifetime, Visitor};
-use netanvil_serve::{connection, ApiResponse, Service, LOGIN_PATH, LOGIN_PROTOCOL};
-use rustls::pki_types::ServerName;
+use netanvil_serve::{
+    causes, connection, last_cause, ApiResponse, Connector, NotOpen, Open, Service, LOGIN_PATH,
+    LOGIN_PROTOCOL,
+};
 use rustls::{AlertDescription, InvalidMessage};
 use serde::Serialize;
-use tokio::net::TcpStream;
-use tokio::task::JoinSet;
-use tokio::time::{interval, timeout};
-use tokio_rustls::client::TlsStream;
-use tokio_rustls::TlsConnector;
+use tokio::time::timeout;
 
 use crate::messages::{Again, Next, Reply};
 use crate::{Prover, Start};
@@ -59,12 +56,6 @@ pub struct Leader {
 }
 
 impl Leader {
-    /// How long it can take until there is a connection.
-    pub const PATIENCE: Duration = Duration::from_secs(10);
-    /// How long after a connection the next one is tried, if none is open by then. RFC 8305
-    /// recommends this for the addresses of a host.
-    pub const PAUSE: Duration = Duration::from_millis(250);
-
     pub fn new(host: Address, port: u16) -> Self {
         Self { host, port }
     }
@@ -153,34 +144,26 @@ impl fmt::Display for Leader {
 
 /// A connection for one message.
 struct Connection {
-    stream: TlsStream<TcpStream>,
+    stream: Open,
     /// See [`connection`].
     id: [u8; 32],
 }
 
 impl Connection {
     async fn open(leader: &Leader, visitor: &Visitor) -> Result<Self, String> {
-        let host = leader.host();
-        let name = ServerName::try_from(host.clone()).map_err(|e| format!("{host}: {e}"))?;
-        let port = leader.port;
-        let connector = TlsConnector::from(visitor.config());
-        let connect = || {
-            let (host, name, connector) = (host.clone(), name.clone(), connector.clone());
-            async move {
-                let stream = TcpStream::connect((host.as_str(), port)).await?;
-                connector.connect(name, stream).await
-            }
-        };
-        let stream = first_open(connect).await;
-        let stream = stream.map_err(|why| match why {
-            NotOpen::Silent => format!("{leader} does not answer"),
+        let to = format!("https://{leader}").parse();
+        let to = to.map_err(|e| format!("{leader}: {e}"))?;
+        let connector = Connector::new(visitor.config(), Connector::PATIENCE);
+        let stream = connector.open(&to).await.map_err(|why| match why {
+            NotOpen::Silent(_) => format!("{leader} does not answer"),
             NotOpen::Closed(e) => format!(
-                "{leader} closes connections before they are open: {e}. It may have more of them \
-                 than it has time for"
+                "{leader} closes connections before they are open: {}. It may have more of them \
+                 than it has time for",
+                last_cause(&*e)
             ),
-            NotOpen::Failed(e) => format!("{leader}: {}", meaning(&e)),
+            NotOpen::Failed(e) => format!("{leader}: {}", meaning(&*e)),
         })?;
-        let tls = stream.get_ref().1;
+        let tls = stream.tls();
         // Another service may not even look at what we have asked for.
         if tls.alpn_protocol() != Some(LOGIN_PROTOCOL) {
             return Err(format!("{leader}: {NO_LOGIN}"));
@@ -221,7 +204,7 @@ impl Connection {
         leader: &Leader,
         message: Vec<u8>,
     ) -> Result<(StatusCode, Bytes), Box<dyn std::error::Error + Send + Sync>> {
-        let (mut sender, connection) = http1::handshake(TokioIo::new(self.stream)).await?;
+        let (mut sender, connection) = http1::handshake(self.stream).await?;
         let request = Request::post(LOGIN_PATH)
             .header(header::HOST, leader.to_string())
             .header(header::CONTENT_TYPE, "application/json")
@@ -244,62 +227,11 @@ impl Connection {
     }
 }
 
-/// Why there is no connection.
-#[derive(Debug)]
-enum NotOpen {
-    /// Nobody has answered in time.
-    Silent,
-    /// The other side has closed some of them, and not answered on the others.
-    Closed(io::Error),
-    /// It would be the same with another one.
-    Failed(io::Error),
-}
-
-/// The first of several connections that is open. A leader to which more strangers connect
-/// than it has time for serves a new one at once or hardly ever, and closes some of the others
-/// after a while. So this tries another one after each pause, and leaves those before it open,
-/// as it can also be the way that is long.
-async fn first_open<T, F>(connect: impl Fn() -> F) -> Result<T, NotOpen>
-where
-    T: Send + 'static,
-    F: Future<Output = io::Result<T>> + Send + 'static,
-{
-    let mut closed = None;
-    let first = async {
-        let mut pause = interval(Leader::PAUSE);
-        let mut attempts = JoinSet::new();
-        loop {
-            tokio::select! {
-                biased;
-                Some(attempt) = attempts.join_next() => {
-                    match attempt.expect("an attempt does not panic") {
-                        Err(e) if is_closed(&e) => closed = Some(e),
-                        ended => return ended,
-                    }
-                }
-                _ = pause.tick() => {
-                    attempts.spawn(connect());
-                }
-            }
-        }
-    };
-    match timeout(Leader::PATIENCE, first).await {
-        Ok(ended) => ended.map_err(NotOpen::Failed),
-        Err(_) => Err(closed.map_or(NotOpen::Silent, NotOpen::Closed)),
-    }
-}
-
-/// Whether the other side has closed a connection without saying why.
-fn is_closed(error: &io::Error) -> bool {
-    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
-    [BrokenPipe, ConnectionReset, UnexpectedEof].contains(&error.kind())
-}
-
 /// What an error means for somebody who wants to log in.
-fn meaning(error: &io::Error) -> String {
+fn meaning(error: &(dyn Error + 'static)) -> String {
     use rustls::Error::{AlertReceived, InvalidMessage as Invalid, Other};
-    let tls = error.get_ref().and_then(|e| e.downcast_ref());
-    match tls {
+    let nobody_listens = |e: &io::Error| e.kind() == io::ErrorKind::ConnectionRefused;
+    match causes(error).next() {
         // From the `Visitor`, about the certificate.
         Some(Other(why)) => why.to_string(),
         Some(Invalid(InvalidMessage::InvalidContentType)) => {
@@ -312,11 +244,12 @@ fn meaning(error: &io::Error) -> String {
             | AlertDescription::CertificateRequired,
         )) => NO_LOGIN.into(),
         Some(e) => e.to_string(),
-        None if error.kind() == io::ErrorKind::ConnectionRefused => format!(
-            "nothing listens there ({error}). Does the leader daemon run, and is this its port? If \
-             it has another one, use HOST:PORT"
+        None if causes(error).any(nobody_listens) => format!(
+            "nothing listens there ({}). Does the leader daemon run, and is this its port? If it \
+             has another one, use HOST:PORT",
+            last_cause(error)
         ),
-        None => error.to_string(),
+        None => last_cause(error),
     }
 }
 
@@ -341,89 +274,10 @@ pub fn about_clocks(certificate: &Details, now: SystemTime) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::io::ErrorKind;
-
     use netanvil_certs::{Clock, Fingerprint, LeaderCa};
     use tokio::net::TcpListener;
-    use tokio::time::{sleep, Instant};
 
     use super::*;
-
-    /// What becomes of a connection, and after how many milliseconds.
-    #[derive(Clone, Copy)]
-    enum Fate {
-        Open(u64),
-        Fails(u64, ErrorKind),
-        Silent,
-    }
-
-    /// Which connection was the first that was open, after how long, and when each of them has
-    /// begun.
-    async fn attempts(fate: impl Fn(usize) -> Fate) -> (Result<usize, String>, u128, Vec<u128>) {
-        let begun = Instant::now();
-        let begins = RefCell::new(Vec::new());
-        let connect = || {
-            let i = begins.borrow().len();
-            begins.borrow_mut().push(begun.elapsed().as_millis());
-            let (after, end) = match fate(i) {
-                Fate::Open(after) => (after, Ok(i)),
-                Fate::Fails(after, kind) => (after, Err(kind)),
-                Fate::Silent => (u64::MAX, Ok(i)),
-            };
-            async move {
-                sleep(Duration::from_millis(after)).await;
-                end.map_err(io::Error::from)
-            }
-        };
-        let first = first_open(connect).await;
-        let first = first.map_err(|why| format!("{why:?}"));
-        (first, begun.elapsed().as_millis(), begins.into_inner())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_first_connection_that_is_open_counts() {
-        use ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, UnexpectedEof};
-        use Fate::{Fails, Open, Silent};
-        type Expected<'a> = (Result<usize, &'a str>, u128, &'a [u128]);
-        let cases: [(&[Fate], Expected); 7] = [
-            (&[Open(0)], (Ok(0), 0, &[0])),
-            (&[Open(249)], (Ok(0), 249, &[0])),
-            // It is a long way to the leader.
-            (&[Open(600); 3], (Ok(0), 600, &[0, 250, 500])),
-            (&[Silent, Open(300), Open(10)], (Ok(2), 510, &[0, 250, 500])),
-            (
-                &[Fails(10, ConnectionReset), Open(5)],
-                (Ok(1), 255, &[0, 250]),
-            ),
-            (
-                &[
-                    Silent,
-                    Fails(0, BrokenPipe),
-                    Fails(300, UnexpectedEof),
-                    Open(1),
-                ],
-                (Ok(3), 751, &[0, 250, 500, 750]),
-            ),
-            // Nobody listens there.
-            (
-                &[Silent, Fails(20, ConnectionRefused)],
-                (Err("Failed(Kind(ConnectionRefused))"), 270, &[0, 250]),
-            ),
-        ];
-        for (fates, (first, after, begins)) in cases {
-            let expected = (first.map_err(String::from), after, begins.to_vec());
-            assert_eq!(attempts(|i| fates[i]).await, expected);
-        }
-        for (fate, error) in [
-            (Silent, "Silent"),
-            (Fails(1, UnexpectedEof), "Closed(Kind(UnexpectedEof))"),
-        ] {
-            let (first, after, begins) = attempts(|_| fate).await;
-            assert_eq!((first, after), (Err(error.into()), 10_000));
-            assert_eq!(begins, Vec::from_iter((0..=40).map(|i| i * 250)));
-        }
-    }
 
     /// One accepts nobody, and another one hangs up on everybody.
     #[tokio::test(start_paused = true)]

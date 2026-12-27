@@ -38,10 +38,10 @@ use crate::guard::{require, Guard, Peer, Purpose};
 use crate::limits::{Connections, Limits};
 use crate::server::over_tls;
 use crate::{
-    connection, route, work_on, About, Access, Answer, ApiResponse, Audit, Caller, ClientAddress,
-    Door, JsonBody, Kind, LargeAnswers, LoggedIn, Look, OwnCertificate, Path, Permission, Port,
-    Query, Refused, Route, Routes, ServerTls, Service, Visit, LOGIN_PROTOCOL, MAX_BODY_BYTES,
-    MAX_COMMAND_BYTES, MAX_VALUES,
+    causes, connection, route, work_on, About, Access, Answer, ApiResponse, Audit, Caller,
+    ClientAddress, Connector, Door, JsonBody, Kind, LargeAnswers, LoggedIn, Look, NotOpen,
+    OwnCertificate, Path, Permission, Port, Query, Refused, Route, Routes, ServerTls, Service,
+    Visit, LOGIN_PROTOCOL, MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_VALUES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -629,6 +629,28 @@ async fn a_client_in_the_process_of_a_service_sees_its_certificate() {
     };
     assert!(check("localhost").is_ok());
     assert!(check("elsewhere").is_err());
+}
+
+/// Another service can have a certificate of the same CA.
+#[tokio::test]
+async fn a_connection_is_only_open_with_the_certificate_for_its_host() {
+    let addr = service();
+    let config = CA.client_config(Some(OPERATOR)).into();
+    let connector = Connector::new(config, Connector::PATIENCE);
+    let open = async |host| {
+        let url = format!("https://{host}:{}/tests", addr.port());
+        connector.open(&url.parse().unwrap()).await
+    };
+    let stream = open("localhost").await.unwrap();
+    assert!(stream.tls().peer_certificates().is_some());
+    let Err(NotOpen::Failed(error)) = open("127.0.0.1").await else {
+        panic!("this is not the name in the certificate");
+    };
+    let error = causes(&*error).next();
+    assert!(
+        matches!(error, Some(rustls::Error::InvalidCertificate(_))),
+        "{error:?}"
+    );
 }
 
 /// Their connections take places like those from the network.

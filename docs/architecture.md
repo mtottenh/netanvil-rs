@@ -2506,8 +2506,9 @@ netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
-netanvil-serve          How network services listen, and who may do what there.
-                        For tests, a way to a service that needs no socket.
+netanvil-serve          How network services listen, who may do what there, and how
+                        clients get connections to one that is busy. For tests,
+                        a way to a service that needs no socket.
 netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
                         requests, lifetimes, files, and the settings of TLS.
 netanvil-login          Login at a leader: list of users, proofs of identity behind
@@ -2565,7 +2566,7 @@ by a single crate: a second one that wants it has to add a row.
 | `flume` | `clock`, `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
 | `hyper` | `http`, `serve`, `login`, `distributed` |
-| `hyper-util` | `serve`, `login` |
+| `hyper-util` | `serve` |
 | `http-body-util` | `http`, `login` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
@@ -2573,7 +2574,7 @@ by a single crate: a second one that wants it has to add a row.
 | `x509-parser` | `serve`, `certs` |
 | `ring` | `certs`, `login`, `distributed` |
 | `time` | `serve`, `certs`, `login` |
-| `tokio-rustls` | `serve`, `login` |
+| `tokio-rustls` | `serve` |
 | `ratatui` | `dashboard` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa` | every crate |
 

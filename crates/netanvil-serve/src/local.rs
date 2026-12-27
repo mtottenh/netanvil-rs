@@ -24,6 +24,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::guard::Guard;
 use crate::limits::Connections;
+use crate::reach::ShownCertificate;
 use crate::server::{over_tls, while_allowed};
 
 /// How much either end of a connection can send before the other one reads.
@@ -35,12 +36,6 @@ const BUFFER_BYTES: usize = 64 * 1024;
 pub struct Local {
     connections: mpsc::UnboundedSender<DuplexStream>,
 }
-
-/// The certificate that a service has shown on the connection of an answer, as
-/// DER. An answer of [`Local::request`] has it among its extensions, so that a
-/// client can see who has answered, as it can over the network.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShownCertificate(pub Vec<u8>);
 
 /// The ends of the connections of a [`Local`] that the service has.
 pub(crate) struct Streams(mpsc::UnboundedReceiver<DuplexStream>);
@@ -81,7 +76,8 @@ impl Local {
     ///
     /// Fails like a request over the network: if one side does not accept the
     /// certificate of the other, or the service closes the connection. The
-    /// answer has the [`ShownCertificate`] of the service.
+    /// answer has the [`ShownCertificate`] of the service among its extensions, as
+    /// over the network.
     pub async fn request(
         &self,
         tls: Arc<ClientConfig>,
@@ -102,8 +98,7 @@ impl Local {
         let refused = |_| io::Error::new(io::ErrorKind::ConnectionRefused, "nothing serves");
         self.connections.send(theirs).map_err(refused)?;
         let stream = TlsConnector::from(tls).connect(name, ours).await?;
-        let shown = stream.get_ref().1.peer_certificates();
-        let shown = shown.and_then(|chain| Some(ShownCertificate(chain.first()?.to_vec())));
+        let shown = ShownCertificate::on(stream.get_ref().1);
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;

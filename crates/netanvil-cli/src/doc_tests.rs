@@ -38,14 +38,14 @@ use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
 use netanvil_distributed::{TestInfo, TestQueue, LOOK_AGAIN};
-use netanvil_login::{roles, Entrance, Issuer, Leader};
+use netanvil_login::{roles, Entrance, Issuer};
 use netanvil_proto::cluster::{
     lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_LEADERS, MAX_WORD_BYTES,
 };
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{
-    Audit, HealthPort, Kind, Name, Permission, Port, Route, Service, LOGIN_PATH, MAX_BODY_BYTES,
-    MAX_COMMAND_BYTES, MAX_ERROR_BYTES, MAX_VALUES,
+    Audit, Connector, HealthPort, Kind, Name, Permission, Port, Route, Service, LOGIN_PATH,
+    MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_ERROR_BYTES, MAX_VALUES,
 };
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
@@ -2341,6 +2341,7 @@ fn limits_of_logins() -> Vec<Place> {
         Entrance::MAX_UNFINISHED_PER_CLIENT,
     );
     let patience = Issuer::MINUTES;
+    let reached = Connector::PATIENCE.as_secs();
     let mut places: Vec<Place> = roles()
         .map(|role| {
             let start = format!("| `{role}` |");
@@ -2365,19 +2366,19 @@ fn limits_of_logins() -> Vec<Place> {
             architecture,
             paragraph_with(architecture, "`login` opens"),
             vec![
-                format!("one every {} ms ", Leader::PAUSE.as_millis()),
-                format!("for {} seconds at most", Leader::PATIENCE.as_secs()),
+                format!("one every {} ms ", Connector::PAUSE.as_millis()),
+                format!("for {reached} seconds at most"),
             ],
         ),
         (
             login,
             paragraph(login, "If the leader does not answer"),
-            vec![format!("others for {} seconds", Leader::PATIENCE.as_secs())],
+            vec![format!("others for {reached} seconds")],
         ),
         (
             daemon,
             paragraph(daemon, "Strangers with thousands of addresses"),
-            vec![format!("itself for {} seconds", Leader::PATIENCE.as_secs())],
+            vec![format!("itself for {reached} seconds")],
         ),
         (
             architecture,

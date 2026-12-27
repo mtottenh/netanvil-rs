@@ -2764,7 +2764,6 @@ dependencies = [
  "base64 0.22.1",
  "http-body-util",
  "hyper",
- "hyper-util",
  "libc",
  "netanvil-certs",
  "netanvil-serve",
@@ -2777,7 +2776,6 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
- "tokio-rustls",
  "tracing",
  "utoipa",
 ]

@@ -2975,12 +2975,16 @@ async fn a_service_remembers_from_where_somebody_has_logged_in() {
 
     let mut service = bind(Port::LeaderServer);
     service.set_door(Arc::new(Doorkeeper(CA.door_config().into())));
+    service.guard.limits.kept_per_holder = 1;
     let (guard, connections) = (service.guard, Connections::default());
-    for (client, message, is_known) in [
+    for (client, message, expected) in [
         // A login can need several messages.
-        (1, "hello", false),
-        (2, "no", false),
-        (3, "I am ann", true),
+        (1, "hello", &[][..]),
+        (2, "no", &[]),
+        (3, "I am ann", &[3]),
+        // Nobody takes the place of somebody else.
+        (4, "I am ben", &[3, 4]),
+        (5, "I am ann", &[4, 5]),
     ] {
         let address = SocketAddr::from(([192, 0, 2, client], 1234));
         let slot = connections.admit(address.ip(), &guard.limits);
@@ -2999,8 +3003,12 @@ async fn a_service_remembers_from_where_somebody_has_logged_in() {
         let (_, answer) = tokio::join!(served, talk);
         assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
         drop(slot);
-        let next = connections.admit(address.ip(), &guard.limits);
-        assert_eq!(next.place.is_known(), is_known, "{message}");
+        let is_known = |client: &u8| {
+            let next = connections.admit([192, 0, 2, *client].into(), &guard.limits);
+            next.place.is_known()
+        };
+        let known: Vec<u8> = (1..=5).filter(is_known).collect();
+        assert_eq!(known, expected, "{message}");
     }
 }
 

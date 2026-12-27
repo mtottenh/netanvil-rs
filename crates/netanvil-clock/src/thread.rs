@@ -4,7 +4,7 @@
 //! is not in a simulation, these functions start a thread of the system. Called
 //! on a thread with a simulated clock (feature `sim`), they start an *actor* on
 //! that thread instead: a task that stands for the thread, and runs while the
-//! thread of the simulation waits. [`sim`](crate::sim) says how actors take
+//! thread of the simulation waits. The module `sim` says how actors take
 //! turns, and what they cannot do.
 //!
 //! What a thread runs is given as a function that makes a future, so that the

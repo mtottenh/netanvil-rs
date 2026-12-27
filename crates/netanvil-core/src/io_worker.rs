@@ -14,7 +14,7 @@
 //!
 //! Requests arrive before they are due. The worker starts each one by its own
 //! clock, so nobody has to wake it at the right moment. Until then they stay in
-//! the channel, all but the next one. See [`spin`](crate::spin) for how it waits.
+//! the channel, all but the next one. See the module `spin` for how it waits.
 
 use std::any::Any;
 use std::cell::Cell;

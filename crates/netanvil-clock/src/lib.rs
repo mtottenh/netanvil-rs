@@ -7,7 +7,7 @@
 //! compio, a wait on a channel), and costs nothing more.
 //!
 //! With the feature `sim`, a test can put its thread on a simulated clock
-//! ([`sim::Sim`]). Then time only passes when the thread waits, and it passes
+//! (`sim::Sim`). Then time only passes when the thread waits, and it passes
 //! at once: a wait ends at the moment at which the next thing is due. So a test
 //! of ten seconds takes as long as its code needs, the same instants pass on
 //! every machine, and what the test counts is exact.
@@ -46,7 +46,7 @@ pub fn is_simulated() -> bool {
 }
 
 /// Whether the caller is a task of a simulation: of a thread that was started
-/// on a simulated clock, or of the event loop of [`sim::Sim::block_on`].
+/// on a simulated clock, or of the event loop of `sim::Sim::block_on`.
 ///
 /// The thread is not its own then. It cannot wait for a message like a thread
 /// ([`blocking::recv`] and the like), because nobody could send one meanwhile,
@@ -176,7 +176,7 @@ pub fn run_owned<F: Future>(future: F) -> F::Output {
 /// ready when it is first polled. So a loop that only waits here is run by
 /// [`run_owned`], and costs what it would cost with the blocking calls.
 ///
-/// In a task of an actor of a simulation ([`sim`]), they wait as tasks do, and
+/// In a task of an actor of a simulation (`sim`), they wait as tasks do, and
 /// the other actors go on.
 pub mod owned {
     use std::time::Instant;

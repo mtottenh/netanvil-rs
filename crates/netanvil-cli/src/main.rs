@@ -91,7 +91,7 @@ enum Commands {
         listen: String,
 
         /// Human-readable node identifier for metrics labels and logging.
-        /// Defaults to <hostname>:<port> if not specified.
+        /// Defaults to HOSTNAME:PORT if not specified.
         #[arg(long, value_parser = node_id)]
         node_id: Option<String>,
 

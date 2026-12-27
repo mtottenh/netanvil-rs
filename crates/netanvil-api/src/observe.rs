@@ -197,14 +197,17 @@ impl Threads {
 
     fn totals(&mut self, clock: impl Fn() -> Instant, workers: usize) -> Before {
         self.find(workers);
+        let cpus = self.kernel.cpu_times().unwrap_or_default();
+        // Between the times of the CPUs and of the threads, which are compared with
+        // the time between two such stamps. On a busy machine, this thread can have
+        // to wait for a CPU for a long time before it gets here, or after it.
+        let at = clock();
         Before {
-            cpus: self.kernel.cpu_times().unwrap_or_default(),
+            at,
+            cpus,
             threads: self.times(),
             throttled: (self.throttled)(),
             has_programs: false,
-            // After the reading: on a busy machine, this thread can have to wait
-            // for a CPU for a long time before it gets to it.
-            at: clock(),
         }
     }
 
@@ -685,17 +688,27 @@ mod tests {
         (value - expected).abs() < 0.011
     }
 
-    /// Whoever looks may have to wait for a CPU on the way to what it reads.
+    /// Whoever looks may have to wait for a CPU on the way to what it reads, and
+    /// after it.
     #[test]
     fn a_reading_that_was_held_up_counts_from_when_it_was_done() {
         let mut lab = Lab::new();
         let second = Duration::from_secs(1);
         let now = Arc::new(Mutex::new(lab.now));
+        // The clock is asked before the programs are looked at, and then between
+        // the readings. A second passes in between, the first time.
+        let asked = AtomicU64::new(0);
         let clock = {
             let now = now.clone();
-            move || *now.lock().unwrap()
+            move || {
+                let mut now = now.lock().unwrap();
+                if asked.fetch_add(1, Ordering::Relaxed) == 1 {
+                    *now += second;
+                }
+                *now
+            }
         };
-        // Only the first reading takes a second.
+        // And another one after the threads have been read for the first time.
         let (time, held_up) = (now.clone(), AtomicBool::new(true));
         lab.threads.throttled = Box::new(move || {
             if held_up.swap(false, Ordering::Relaxed) {
@@ -707,8 +720,9 @@ mod tests {
         *now.lock().unwrap() += second;
         lab.thread(WORKERS[1], "netanvil-io-1", 2, 3, 41, 0);
         let threads = lab.threads.look_at(&clock, &on_time(), false);
+        // It ran 0.4 s in the 2 s between the two readings of its times.
         let works = threads[2].time.unwrap().works;
-        assert!(is_about(works, 0.4), "{works}");
+        assert!(is_about(works, 0.2), "{works}");
     }
 
     #[test]

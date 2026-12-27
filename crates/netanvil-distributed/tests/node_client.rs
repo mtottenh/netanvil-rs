@@ -619,15 +619,15 @@ fn a_connection_that_breaks_is_explained() {
         let _ = stream.read(&mut [0; 4096]);
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{{");
     });
-    for addr in [
-        before_it_reads,
-        instead_of_an_answer,
-        properly,
-        within_an_answer,
+    for (agent, addr) in [
+        ("before it reads", before_it_reads),
+        ("instead of an answer", instead_of_an_answer),
+        ("properly", properly),
+        ("within an answer", within_an_answer),
     ] {
         let error = error_about(&addr);
-        assert!(error.contains("closed the connection"), "{error}");
-        assert!(error.contains("see its log"), "{error}");
+        assert!(error.contains("closed the connection"), "{agent}: {error}");
+        assert!(error.contains("see its log"), "{agent}: {error}");
     }
 }
 

@@ -46,7 +46,7 @@ leader. See *CERTIFICATES*.
 *--node-id* _ID_
 	Human-readable identifier for metrics labels and logging. Must be
 	different for each agent of a leader, and have no quotes, backslashes or
-	line breaks. Defaults to _<hostname>:<port>_ if not specified. A leader
+	line breaks. Defaults to _HOSTNAME:PORT_ if not specified. A leader
 	refuses an agent whose ID is the name in the certificate of another agent,
 	also with a port after it. So if two agents on one machine have certificates
 	with different names, and one of those is the name of the host, the other

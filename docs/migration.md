@@ -685,6 +685,9 @@ These no longer compile:
 - `TimingBreakdown` has a new field `connection_wait`. An executor of your own that
   makes requests wait for a connection should set it. `total` still contains it, and
   `service_time()` does not.
+- `ExecutionResult` has a new field `bytes_received`, from which the received bytes are
+  counted. An executor of your own has to set it to all that arrived, with what the
+  protocol adds. `response_size` is what plugins and the event log see.
 - `TestSpec` and the types for its rate are gone. `TestConfig` has the same options, and
   its fields have the names from the table [above](#configurations-and-submitted-tests).
   `TestQueue::enqueue` takes a `TestConfig`, and `enqueue_config` is `enqueue_own`.

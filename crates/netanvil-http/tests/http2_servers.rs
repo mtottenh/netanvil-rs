@@ -288,7 +288,7 @@ fn a_silent_connection_is_replaced() {
 fn a_connection_that_answers_some_requests_is_kept() {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let server = Server::new(100, usize::MAX, |_, reply| async move {
-        if COUNT.fetch_add(1, Ordering::SeqCst) % 3 == 0 {
+        if COUNT.fetch_add(1, Ordering::SeqCst).is_multiple_of(3) {
             ok(reply).await;
         } else {
             std::mem::forget(reply);

@@ -96,7 +96,7 @@ impl<G: GapSource> Pacer<G> {
 
     pub fn peek(&self) -> NextRequest {
         match self.pending {
-            Pending::At(t) if self.end_time.map_or(true, |end| t < end) => NextRequest::At(t),
+            Pending::At(t) if self.end_time.is_none_or(|end| t < end) => NextRequest::At(t),
             _ => NextRequest::IdleUntil(self.end_time),
         }
     }

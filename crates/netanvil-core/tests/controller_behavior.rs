@@ -372,7 +372,7 @@ impl Adaptive {
                 control_interval: INTERVAL,
                 metrics_delay: Duration::ZERO,
                 request_timeout: Duration::from_secs(30),
-                test_duration: test_duration,
+                test_duration,
             },
             clock.now(),
             clock.clone(),

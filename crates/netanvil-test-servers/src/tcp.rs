@@ -510,10 +510,8 @@ async fn handle_tcp_protocol(
         let mut header_bytes = buf[..n].to_vec();
         pool.give(buf);
 
-        if header_bytes.len() < 2 {
-            if !read_header_bytes(stream, &mut header_bytes, 2).await {
-                return;
-            }
+        if header_bytes.len() < 2 && !read_header_bytes(stream, &mut header_bytes, 2).await {
+            return;
         }
 
         let header_len = header_bytes[1] as usize;
@@ -528,10 +526,10 @@ async fn handle_tcp_protocol(
         }
 
         // Read remaining header bytes if needed.
-        if header_bytes.len() < header_len {
-            if !read_header_bytes(stream, &mut header_bytes, header_len).await {
-                return;
-            }
+        if header_bytes.len() < header_len
+            && !read_header_bytes(stream, &mut header_bytes, header_len).await
+        {
+            return;
         }
 
         if let Some(header) = protocol::parse_header(&header_bytes[..header_len]) {

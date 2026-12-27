@@ -69,9 +69,11 @@ const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 /// Added to the time that an agent needs to finish.
 pub const FINISH_MARGIN: Duration = Duration::from_secs(5);
 
+/// What a call of a signal source waits for.
+pub type SignalFuture = Pin<Box<dyn Future<Output = Vec<(String, f64)>> + Send>>;
+
 /// Async signal source: called each tick to get external signals.
-pub type AsyncSignalSource =
-    Box<dyn FnMut() -> Pin<Box<dyn Future<Output = Vec<(String, f64)>> + Send>> + Send>;
+pub type AsyncSignalSource = Box<dyn FnMut() -> SignalFuture + Send>;
 
 /// Creates the rate controller when load generation starts.
 type ControllerFactory = Box<dyn FnOnce(std::time::Instant) -> Result<Box<dyn RateController>>>;

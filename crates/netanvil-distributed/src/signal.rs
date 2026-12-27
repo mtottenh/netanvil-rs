@@ -4,11 +4,11 @@
 //! value (e.g., "load" from `{"load": 82.5}`). Used by the leader to
 //! feed server-reported metrics into the PID rate controller.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use netanvil_types::{read_answer, MetricsSource, MAX_SIGNAL_BYTES};
+
+use crate::coordinator::SignalFuture;
 
 /// How long one poll may take.
 const POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,9 +34,7 @@ impl HttpSignalPoller {
     }
 
     /// Create an async closure suitable for `coordinator.set_signal_source()`.
-    pub fn into_source(
-        self,
-    ) -> impl FnMut() -> Pin<Box<dyn Future<Output = Vec<(String, f64)>> + Send>> + Send {
+    pub fn into_source(self) -> impl FnMut() -> SignalFuture + Send {
         let Self { client, source } = self;
         move || {
             let client = client.clone();

@@ -262,7 +262,7 @@ mod tests {
     impl Write for TestDisk {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
             if self.permits.recv().is_err() {
-                return Err(std::io::Error::new(std::io::ErrorKind::Other, "disk full"));
+                return Err(std::io::Error::other("disk full"));
             }
             let block = &data[..data.len().min(BLOCK)];
             self.content.lock().unwrap().extend(block);

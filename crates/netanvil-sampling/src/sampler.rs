@@ -255,7 +255,7 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(42);
         for _ in 0..1000 {
             let v = s.sample(&mut rng);
-            assert!(v >= 1 && v <= 1000, "got {v}");
+            assert!((1..=1000).contains(&v), "got {v}");
         }
     }
 

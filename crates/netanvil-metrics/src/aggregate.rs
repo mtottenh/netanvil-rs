@@ -600,7 +600,7 @@ mod tests {
             new.counts.requests = value();
             new.window_start = start + Duration::from_nanos(value());
             new.window_end = new.window_start + Duration::from_nanos(value());
-            new.last_start = (i % 2 == 0).then_some(new.window_end);
+            new.last_start = i.is_multiple_of(2).then_some(new.window_end);
             for sum in [
                 &mut new.handout_lead_sum_ns,
                 &mut new.spin_ns,

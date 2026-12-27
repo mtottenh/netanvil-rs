@@ -467,7 +467,7 @@ fn a_baseline_is_not_taken_from_the_first_windows_after_a_hold() {
             returned.get_or_insert(t);
         }
         // Slow until 15 s after the rate is back.
-        let slow = returned.map_or(true, |since| t - since < 15.0);
+        let slow = returned.is_none_or(|since| t - since < 15.0);
         with_p99(window(rate, dt), if slow { 200.0 } else { 10.0 })
     });
     assert_eq!(constraint_state(&sim, "limit"), Some(30.0));

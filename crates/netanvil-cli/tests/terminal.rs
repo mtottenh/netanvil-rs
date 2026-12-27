@@ -1238,6 +1238,11 @@ fn a_signal_ends_the_view_and_not_the_test() {
         assert_eq!(unsafe { libc::kill(process, signal) }, 0);
     };
     of_leader(libc::SIGSTOP);
+    // Both have given up their connection by then, and what they want gets no other one.
+    for terminal in [&mut patient, &mut impatient] {
+        terminal.wait_for_text("No answer from the leader: it says nothing for");
+    }
+    let begin = Instant::now();
     for terminal in [&mut patient, &mut impatient] {
         answer(terminal, "p", "Pause the test?");
         terminal.send("q");
@@ -1247,12 +1252,11 @@ fn a_signal_ends_the_view_and_not_the_test() {
     impatient.send(CTRL_C);
     assert_eq!(impatient.end().signal(), Some(libc::SIGINT));
     assert!(impatient.is_restored());
-    let begin = Instant::now();
     assert!(patient.end().success());
-    assert!(begin.elapsed() < Duration::from_secs(10));
+    assert!(begin.elapsed() < Duration::from_secs(20));
     let last_words = format!("{id}: the leader does not answer, so nobody knows how");
-    let unknown = "pause: It is not known whether this had an effect: ";
-    assert_in_order(&patient.screen.normal(), &[waits, unknown, &last_words]);
+    let not_sent = "pause: No effect: it says nothing for 10 s.";
+    assert_in_order(&patient.screen.normal(), &[waits, not_sent, &last_words]);
     of_leader(libc::SIGCONT);
 }
 

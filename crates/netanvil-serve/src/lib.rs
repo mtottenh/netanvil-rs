@@ -18,11 +18,12 @@
 //! - [`Audit`] is the record of who has changed something.
 //! - [`Service`] accepts connections and applies the limits. With the feature
 //!   `testing`, it also has a way in for the tests of other crates that needs no
-//!   socket: `Local`, whose answers have the `ShownCertificate` of the service.
+//!   socket: `Local`.
 //! - [`Door`] is the way in for those who have no certificate yet. Nothing else can be
 //!   reached through it.
 //! - [`Routes::add_large`] and [`work_on`] keep something large from holding up others.
 //! - [`ClientTls`] is the counterpart of [`ServerTls`] for those who use a service.
+//!   [`Connector`] gets them their connections, also to one that has little time.
 //! - [`OwnCertificate`] tells programs when somebody has to renew one.
 //! - [`HealthPort`] is for those without a certificate who can restart a service. It
 //!   says nothing else.
@@ -43,6 +44,7 @@ mod limits;
 mod local;
 mod mark;
 mod permission;
+mod reach;
 mod route;
 mod server;
 #[cfg(test)]
@@ -68,8 +70,11 @@ pub use ends::{unix_seconds, OwnCertificate};
 pub use health::HealthPort;
 pub use limits::network;
 #[cfg(any(test, feature = "testing"))]
-pub use local::{Local, ShownCertificate};
+pub use local::Local;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;
+pub use reach::{
+    causes, is_closed, last_cause, Connector, NotOpen, Open, ShownCertificate, Silence,
+};
 pub use route::{Documented, Route, Routes};
 pub use server::Service;

@@ -14,7 +14,7 @@ testing = ["hyper/client"]
 [dependencies]
 axum = { workspace = true }
 hyper = { workspace = true }
-hyper-util = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy"] }
 libc = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
 serde = { workspace = true }

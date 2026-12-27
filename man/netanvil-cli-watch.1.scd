@@ -30,9 +30,10 @@ The view stays when the test is over, so that you can go back to what has happen
 After you leave, the last line on the terminal says what became of the test, and where its
 result is.
 
-If the leader does not answer, the view keeps what it has, says for how long there has
-been nothing new, and tries again until you leave. If you leave just after you have
-paused the test or changed something else, this waits a few seconds for the leader's
+If the leader does not answer at the beginning, or closes the connection because it has too
+many of them, this tries others for 10 seconds. Later, the view keeps what it has, says for how
+long there has been nothing new, and tries again until you leave. If you leave just after you have
+paused the test or changed something else, this waits up to 15 seconds for the leader's
 answer to that, and says so. Ctrl-C ends it without.
 
 # OPTIONS

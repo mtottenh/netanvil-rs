@@ -3,28 +3,38 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::future::Future;
-use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{Method, Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper_util::client::legacy::connect::capture_connection;
+use hyper_util::client::legacy::{self, Client};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use netanvil_proto::cluster::{
     NodeDescription, PrepareAnswer, PrepareRequest, RateRequest, Refusal, RefusalCode,
     ReportRequest, RevocationList, RevocationLists, RevokedAnswer, RevokedRequest, StartRequest,
     StopRequest, TestOutcome, TestRef, TestReport, TestRequest, MAX_AGENT_ERROR_BYTES,
 };
 use netanvil_serve::{
-    shortened_to, timestamp, ClientTls, JsonSize, Kind, Mark, Name, Service, MAX_BODY_BYTES,
+    causes, last_cause, shortened_to, timestamp, ClientTls, Connector, JsonSize, Kind, Mark, Name,
+    Service, ShownCertificate, Silence, MAX_BODY_BYTES,
 };
 use netanvil_types::text::printable;
 use netanvil_types::PlannedLoad;
-use reqwest::header::CONTENT_TYPE;
-use reqwest::tls::TlsInfo;
-use reqwest::{RequestBuilder, Response};
 use rustls::pki_types::UnixTime;
 use rustls::{AlertDescription, CertificateError, ClientConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::time::sleep;
+use url::Url;
+
+use crate::agents::REQUEST_TIMEOUT;
+
+type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Largest accepted report or result, usually with less than 100 KB, and answer of a
 /// leader. The longest of those is for somebody who begins to watch a test.
@@ -41,6 +51,13 @@ pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 /// How many connections are tried for a request, if they end before it is sent.
 const MAX_CONNECTIONS: usize = 5;
+
+/// How long a leader tries to open a connection to an agent. This ends before the wait for the
+/// answer to its first question does, so that it can say why it has not reached the agent.
+pub const REACHED_WITHIN: Duration = REQUEST_TIMEOUT.saturating_sub(Connector::PAUSE);
+
+/// How long a connection is kept that nobody uses.
+const KEPT_FOR: Duration = Duration::from_secs(90);
 
 /// Why a request to an agent had no success. Often in the agent's own words.
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +170,7 @@ pub(crate) enum Origin {
 pub(crate) struct Https {
     pub tls: Arc<dyn ClientTls>,
     connections: Mutex<Connections>,
+    connector: Connector,
     sides: Sides,
     patience: Option<Duration>,
 }
@@ -160,25 +178,32 @@ pub(crate) struct Https {
 /// Those that began with the same certificates and CAs.
 struct Connections {
     config: Arc<ClientConfig>,
-    client: reqwest::Client,
+    client: Client<Connector, Full<Bytes>>,
 }
 
 impl Connections {
-    fn new(config: Arc<ClientConfig>, patience: Option<Duration>) -> Result<Self, String> {
-        let mut client = reqwest::Client::builder()
-            .use_preconfigured_tls((*config).clone())
-            // These are not web sites: a proxy for those cannot reach them.
-            .no_proxy()
-            // Nor do they send anybody anywhere else.
-            .redirect(reqwest::redirect::Policy::none())
-            .tls_info(true);
-        if let Some(patience) = patience {
-            client = client.read_timeout(patience);
-        }
-        let client = client.build();
-        let client = client.map_err(|e| format!("cannot set up the HTTP client: {}", chain(&e)))?;
-        Ok(Self { config, client })
+    fn new(config: Arc<ClientConfig>, connector: Connector) -> Self {
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(KEPT_FOR)
+            .build(connector);
+        Self { config, client }
     }
+}
+
+/// A request, with this JSON if it is not empty.
+pub(crate) fn request(
+    method: Method,
+    url: &str,
+    json: Bytes,
+) -> Result<Request<Full<Bytes>>, String> {
+    // This writes the name of a machine as DNS does.
+    let url = Url::parse(url).map_err(|e| format!("cannot use {url}: {e}"))?;
+    let mut request = Request::builder().method(method).uri(url.as_str());
+    if !json.is_empty() {
+        request = request.header(CONTENT_TYPE, "application/json");
+    }
+    request.body(json.into()).map_err(|e| e.to_string())
 }
 
 /// Why nobody has answered.
@@ -187,69 +212,103 @@ pub(crate) struct NoAnswer {
     pub meaning: Option<String>,
     /// Whether the other side can have got the request.
     pub was_sent: bool,
-    pub error: reqwest::Error,
+    pub error: BoxError,
 }
 
 impl From<NoAnswer> for NodeError {
     fn from(NoAnswer { meaning, error, .. }: NoAnswer) -> Self {
-        Self::NoAnswer(meaning.unwrap_or_else(|| chain(&error)))
+        Self::NoAnswer(meaning.unwrap_or_else(|| last_cause(&*error)))
     }
 }
 
 impl Https {
-    /// `tls` decides who may answer. `patience` is for each part of an answer, unless
-    /// whoever sends a request has a time of their own for it.
+    /// `tls` decides who may answer. A connection has to be open after the time `to_connect`.
+    /// Then `patience` is for each part of an answer, unless whoever sends a request has a time
+    /// of their own for it.
     pub fn new(
         tls: Arc<dyn ClientTls>,
         sides: Sides,
+        to_connect: Duration,
         patience: Option<Duration>,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            connections: Mutex::new(Connections::new(tls.config(), patience)?),
+    ) -> Self {
+        let config = tls.config();
+        let connector = Connector::new(config.clone(), to_connect);
+        Self {
+            connections: Connections::new(config, connector.clone()).into(),
+            connector,
             tls,
             sides,
             patience,
-        })
+        }
     }
 
     /// For the next request. Connections with what is not good any more are gone.
-    pub fn client(&self) -> Result<reqwest::Client, String> {
+    fn client(&self) -> Client<Connector, Full<Bytes>> {
         let config = self.tls.config();
         let mut connections = self.connections.lock().unwrap();
         if !Arc::ptr_eq(&connections.config, &config) {
-            *connections = Connections::new(config, self.patience)?;
+            *connections = Connections::new(config.clone(), self.connector.with(config));
         }
-        Ok(connections.client.clone())
+        connections.client.clone()
     }
 
     /// The beginning of the answer.
-    pub async fn send(&self, request: RequestBuilder) -> Result<Response, NoAnswer> {
-        let send = async || {
-            let request = request.try_clone().expect("its body is not a stream");
-            request.send().await
+    pub async fn send(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<Response<Incoming>, NoAnswer> {
+        let client = self.client();
+        let send = || async {
+            let mut request = request.clone();
+            let mut connection = capture_connection(&mut request);
+            let silence = async {
+                connection.wait_for_connection_metadata().await;
+                self.silence().await
+            };
+            tokio::select! {
+                answer = client.request(request) => answer.map_err(BoxError::from),
+                silence = silence => Err(silence.into()),
+            }
         };
         until_sent(send).await.map_err(|e| self.no_answer(e, false))
+    }
+
+    /// Comes when a part of an answer takes too long.
+    async fn silence(&self) -> Silence {
+        let Some(patience) = self.patience else {
+            return std::future::pending().await;
+        };
+        sleep(patience).await;
+        Silence(patience)
     }
 
     /// The rest of it. An error in it if there is too much.
     pub async fn body(
         &self,
-        mut answer: Response,
+        answer: Response<Incoming>,
         max_bytes: usize,
     ) -> Result<Result<Vec<u8>, String>, NoAnswer> {
         let max_bytes = match answer.status().is_success() {
             true => max_bytes,
             false => MAX_ANSWER_BYTES,
         };
+        let mut rest = answer.into_body();
         let mut body = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(|e| self.no_answer(e, true))? {
-            if body.len() + chunk.len() > max_bytes {
+        loop {
+            let part = tokio::select! {
+                part = rest.frame() => part.transpose().map_err(BoxError::from),
+                silence = self.silence() => Err(silence.into()),
+            };
+            let Some(part) = part.map_err(|e| self.no_answer(e, true))? else {
+                return Ok(Ok(body));
+            };
+            let bytes = part.into_data().unwrap_or_default();
+            if body.len() + bytes.len() > max_bytes {
                 let message = format!("the answer is longer than {max_bytes} bytes");
                 return Ok(Err(message));
             }
-            body.extend_from_slice(&chunk);
+            body.extend_from_slice(&bytes);
         }
-        Ok(Ok(body))
     }
 
     /// What to say to whoever is refused because their login has ended.
@@ -258,15 +317,16 @@ impl Https {
     }
 
     /// The answer `has_begun`, or nothing of it is there.
-    fn no_answer(&self, error: reqwest::Error, has_begun: bool) -> NoAnswer {
+    fn no_answer(&self, error: BoxError, has_begun: bool) -> NoAnswer {
         let other = self.sides.other;
-        let about_tls = causes::<rustls::Error>(&error).next();
+        let is_connect = causes(&*error).any(legacy::Error::is_connect);
+        let about_tls = causes::<rustls::Error>(&*error).next();
         let refused =
             about_tls.and_then(|e| meaning(e, &self.sides, self.tls.until(), self.tls.now()));
         // One side has refused the other, which each does before it reads anything. This
         // side can have taken the connection for open by then.
-        let was_sent = refused.is_none() && !error.is_connect() && !is_too_late(&error);
-        let closed = || match error.is_connect() {
+        let was_sent = refused.is_none() && !is_connect && !is_too_late(&*error);
+        let closed = || match is_connect {
             true => format!(
                 "it closed the connection without showing a certificate, so it is something else \
                  than {other}, or has too many connections"
@@ -283,7 +343,7 @@ impl Https {
                       log"
             .into(),
         };
-        let is_closed = about_tls.is_none() && is_closed(&error);
+        let is_closed = about_tls.is_none() && is_closed(&*error);
         NoAnswer {
             meaning: refused.or_else(|| is_closed.then(closed)),
             was_sent,
@@ -313,16 +373,12 @@ const LEADER_AND_AGENT: Sides = Sides {
 impl HttpNodeClient {
     /// `tls` has the certificate of the leader, and decides whom it believes to be an
     /// agent.
-    pub fn new(tls: Arc<dyn ClientTls>) -> Result<Self, String> {
-        Ok(Self {
-            https: Https::new(tls, LEADER_AND_AGENT, None)?,
+    pub fn new(tls: Arc<dyn ClientTls>) -> Self {
+        Self {
+            https: Https::new(tls, LEADER_AND_AGENT, REACHED_WITHIN, None),
             agents: Mutex::default(),
             prepared: Mutex::default(),
-        })
-    }
-
-    fn client(&self) -> Result<reqwest::Client, NodeError> {
-        self.https.client().map_err(NodeError::NoAnswer)
+        }
     }
 
     async fn command<T: DeserializeOwned>(
@@ -332,9 +388,8 @@ impl HttpNodeClient {
         request: &impl Serialize,
         max_bytes: usize,
     ) -> Result<T, NodeError> {
-        let url = format!("https://{addr}/cluster/{command}");
-        let request = self.client()?.post(url).json(request);
-        self.answer(addr, request, max_bytes).await
+        let body = serde_json::to_vec(request).map_err(|e| NodeError::NoAnswer(e.to_string()))?;
+        self.post(addr, command, body.into(), max_bytes).await
     }
 
     async fn order(
@@ -348,13 +403,17 @@ impl HttpNodeClient {
         Ok(())
     }
 
-    async fn answer<T: DeserializeOwned>(
+    async fn post<T: DeserializeOwned>(
         &self,
         addr: &str,
-        request: RequestBuilder,
+        command: &str,
+        body: Bytes,
         max_bytes: usize,
     ) -> Result<T, NodeError> {
-        let body = self.body(addr, request, max_bytes).await?;
+        let path = format!("/cluster/{command}");
+        let body = self
+            .answer(Method::POST, addr, &path, body, max_bytes)
+            .await?;
         let values = JsonSize::of_json(&body).values();
         if values > MAX_ANSWER_VALUES {
             let message = format!("the answer has more than {MAX_ANSWER_VALUES} values: {values}");
@@ -365,13 +424,19 @@ impl HttpNodeClient {
     }
 
     /// The body of a successful answer from the agent there.
-    async fn body(
+    async fn answer(
         &self,
+        method: Method,
         addr: &str,
-        request: RequestBuilder,
+        path: &str,
+        body: Bytes,
         max_bytes: usize,
     ) -> Result<Vec<u8>, NodeError> {
-        let answer = self.https.send(request).await?;
+        let request = request(method, &format!("https://{addr}{path}"), body);
+        let answer = self
+            .https
+            .send(request.map_err(NodeError::NoAnswer)?)
+            .await?;
         self.check_name(addr, &answer)?;
         let status = answer.status();
         let body = self.https.body(answer, max_bytes).await?;
@@ -399,7 +464,7 @@ impl HttpNodeClient {
 
     /// Whether this comes from the agent that has answered first. What an agent says
     /// about itself proves nothing, but its certificate was checked.
-    fn check_name(&self, addr: &str, answer: &Response) -> Result<(), NodeError> {
+    fn check_name(&self, addr: &str, answer: &Response<Incoming>) -> Result<(), NodeError> {
         let shown = self.shown(answer).map_err(NodeError::NoAnswer)?;
         let mut agents = self.agents.lock().unwrap();
         let first = agents.get(addr).and_then(|first| first.name.as_ref());
@@ -415,10 +480,9 @@ impl HttpNodeClient {
         Ok(())
     }
 
-    fn shown(&self, answer: &Response) -> Result<AgentCertificate, String> {
-        let info = answer.extensions().get::<TlsInfo>();
-        let der = info.and_then(TlsInfo::peer_certificate);
-        let der = der.ok_or("nobody knows its certificate")?.to_vec();
+    fn shown(&self, answer: &Response<Incoming>) -> Result<AgentCertificate, String> {
+        let shown = answer.extensions().get::<ShownCertificate>();
+        let der = shown.ok_or("nobody knows its certificate")?.0.clone();
         Ok(AgentCertificate {
             name: Mark::read(&der)?.map(|mark| mark.name),
             until: self.https.tls.server_until(&der)?,
@@ -443,15 +507,8 @@ impl HttpNodeClient {
 
 /// Whether the other side has closed the connection.
 fn is_closed(error: &(dyn Error + 'static)) -> bool {
-    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
-    let closed = [
-        BrokenPipe,
-        ConnectionAborted,
-        ConnectionReset,
-        UnexpectedEof,
-    ];
     let by_hyper = |e: &hyper::Error| e.is_incomplete_message() || e.is_canceled();
-    causes(error).any(|e: &io::Error| closed.contains(&e.kind())) || causes(error).any(by_hyper)
+    netanvil_serve::is_closed(error) || causes(error).any(by_hyper)
 }
 
 /// Send a request, over another connection if one ends before it has taken the request.
@@ -460,10 +517,13 @@ fn is_closed(error: &(dyn Error + 'static)) -> bool {
 /// that is ready for the leader. A request on its way gets to know why, but one that
 /// comes just too late only hears that it was not sent. Then the next one can tell, and
 /// no agent carries out anything twice.
-async fn until_sent<T, E: Error + 'static>(send: impl AsyncFn() -> Result<T, E>) -> Result<T, E> {
+async fn until_sent<T, F>(send: impl Fn() -> F) -> Result<T, BoxError>
+where
+    F: Future<Output = Result<T, BoxError>>,
+{
     for _ in 1..MAX_CONNECTIONS {
         match send().await {
-            Err(e) if is_too_late(&e) => {}
+            Err(e) if is_too_late(&*e) => {}
             result => return result,
         }
     }
@@ -480,29 +540,6 @@ fn is_too_late(error: &(dyn Error + 'static)) -> bool {
 #[derive(Deserialize)]
 pub(crate) struct OtherError {
     pub error: String,
-}
-
-/// An error with its causes. That of reqwest says what failed, not why.
-fn chain(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text = format!("{text}: {cause}");
-        source = cause.source();
-    }
-    text
-}
-
-/// Those of an error and its causes that have this type.
-fn causes<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> impl Iterator<Item = &'a T> {
-    let all = std::iter::successors(Some(error), |&error| {
-        // One of these does not say that what is in it is its cause.
-        match error.downcast_ref().and_then(io::Error::get_ref) {
-            Some(inside) => Some(inside),
-            None => error.source(),
-        }
-    });
-    all.filter_map(|error| error.downcast_ref())
 }
 
 const SAME_CA: &str = "Both need the same ca.crt, and certificates that its CA has signed. On \
@@ -660,10 +697,9 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
-        let url = format!("https://{addr}/info");
-        let request = self.client()?.get(url);
-        let body = self.body(addr, request, MAX_ANSWER_BYTES).await?;
-        NodeDescription::read(&body).map_err(NodeError::NoAnswer)
+        let nothing = Bytes::new();
+        let body = self.answer(Method::GET, addr, "/info", nothing, MAX_ANSWER_BYTES);
+        NodeDescription::read(&body.await?).map_err(NodeError::NoAnswer)
     }
 
     async fn prepare(
@@ -683,11 +719,7 @@ impl NodeClient for HttpNodeClient {
                 ),
             });
         }
-        let url = format!("https://{addr}/cluster/prepare");
-        let request = self.client()?.post(url);
-        let request = request.header(CONTENT_TYPE, "application/json");
-        self.answer(addr, request.body(body), MAX_ANSWER_BYTES)
-            .await
+        self.post(addr, "prepare", body, MAX_ANSWER_BYTES).await
     }
 
     async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
@@ -726,6 +758,7 @@ impl NodeClient for HttpNodeClient {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -899,7 +932,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap();
+        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent));
         let refused = client.prepare("127.0.0.1:1", &request).await.unwrap_err();
         let NodeError::Refused { code, message } = refused else {
             panic!("{refused}");
@@ -911,7 +944,7 @@ mod tests {
     /// Otherwise there would be as many copies of a large test as there are agents.
     #[test]
     fn agents_with_the_same_share_get_the_same_bytes() {
-        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap();
+        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent));
         let load = TestConfig::default().planned_load();
         let request = |fraction| PrepareRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -1007,10 +1040,10 @@ mod tests {
         // As a client for the web says it.
         let error = |when| async move {
             let e = closed(when).await;
-            io::Error::other(io::Error::other(e))
+            BoxError::from(io::Error::other(io::Error::other(e)))
         };
         // The last one has an answer.
-        let result = until_sent(async || {
+        let result = until_sent(|| async {
             attempts.set(attempts.get() + 1);
             match attempts.get() < MAX_CONNECTIONS {
                 true => Err(error(Closed::Before).await),
@@ -1029,7 +1062,7 @@ mod tests {
             (Closed::Afterwards, 1),
         ] {
             attempts.set(0);
-            let result: Result<(), _> = until_sent(async || {
+            let result: Result<(), _> = until_sent(|| async {
                 attempts.set(attempts.get() + 1);
                 Err(error(when).await)
             })

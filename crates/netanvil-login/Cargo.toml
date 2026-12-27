@@ -12,7 +12,6 @@ netanvil-serve = { workspace = true }
 base64 = "0.22"
 http-body-util = "0.1"
 hyper = { workspace = true, features = ["client"] }
-hyper-util = { workspace = true }
 ring = "0.17"
 rustls = { version = "0.23", features = ["ring"] }
 serde = { workspace = true }
@@ -22,7 +21,6 @@ ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "e
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "std"] }
 tokio = { workspace = true }
-tokio-rustls = "0.26"
 tracing = { workspace = true }
 
 [dev-dependencies]

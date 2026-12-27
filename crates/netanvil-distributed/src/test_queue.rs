@@ -806,7 +806,7 @@ impl TestQueue {
     pub async fn run_scheduler_with<C: NodeClient + 'static>(
         &self,
         config: QueueConfig,
-        connect: impl Fn(&Arc<dyn ClientTls>) -> Result<C, String>,
+        connect: impl Fn(&Arc<dyn ClientTls>) -> C,
     ) {
         // The same after a restart, so that agents which are still busy with a
         // test of this leader can be freed.
@@ -852,7 +852,7 @@ impl TestQueue {
     async fn look_after_agents<C: NodeClient>(
         &self,
         config: &QueueConfig,
-        connect: &impl Fn(&Arc<dyn ClientTls>) -> Result<C, String>,
+        connect: &impl Fn(&Arc<dyn ClientTls>) -> C,
         next: &mut tokio::time::Instant,
     ) {
         let agents = config.leader_metrics.agents();
@@ -860,10 +860,7 @@ impl TestQueue {
             tokio::time::sleep_until(*next).await;
             *next = tokio::time::Instant::now() + LOOK_AGAIN;
             // Another one each time, as an agent can have been replaced meanwhile.
-            match connect(&config.tls) {
-                Ok(client) => look_after(agents, &client, &config.workers, self).await,
-                Err(e) => tracing::warn!("cannot look at the agents: {e}"),
-            }
+            look_after(agents, &connect(&config.tls), &config.workers, self).await;
         }
     }
 
@@ -883,23 +880,18 @@ impl TestQueue {
         id: TestId,
         submitted: bool,
         own: TestConfig,
-        connect: &impl Fn(&Arc<dyn ClientTls>) -> Result<C, String>,
+        connect: &impl Fn(&Arc<dyn ClientTls>) -> C,
         config: &QueueConfig,
         leader_id: &str,
     ) {
         tracing::info!(test_id = %id, "starting queued test");
         let metrics = own.external_metrics.clone();
-        let mut coordinator = match connect(&config.tls) {
-            Ok(client) => {
-                let test = TestRef {
-                    test_id: id.0.clone(),
-                    leader_id: leader_id.into(),
-                };
-                let workers = config.workers.clone();
-                DistributedCoordinator::new(client, workers, own, test)
-            }
-            Err(e) => return self.fail_first(&id, e),
+        let (client, workers) = (connect(&config.tls), config.workers.clone());
+        let test = TestRef {
+            test_id: id.0.clone(),
+            leader_id: leader_id.into(),
         };
+        let mut coordinator = DistributedCoordinator::new(client, workers, own, test);
         if let Some(live) = &self.live {
             coordinator.set_live(live.clone());
         }

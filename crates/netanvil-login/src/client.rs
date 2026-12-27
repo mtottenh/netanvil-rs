@@ -1,5 +1,6 @@
 //! Logging in at a leader.
 
+use std::error::Error;
 use std::fmt;
 use std::io;
 use std::str::FromStr;
@@ -9,22 +10,17 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper::{header, Request, StatusCode};
-use hyper_util::rt::TokioIo;
 use netanvil_certs::{Address, Details, Lifetime, Visitor};
-use netanvil_serve::{connection, ApiResponse, Service, LOGIN_PATH, LOGIN_PROTOCOL};
-use rustls::pki_types::ServerName;
+use netanvil_serve::{
+    causes, connection, last_cause, ApiResponse, Connector, NotOpen, Open, Service, LOGIN_PATH,
+    LOGIN_PROTOCOL,
+};
 use rustls::{AlertDescription, InvalidMessage};
 use serde::Serialize;
-use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_rustls::client::TlsStream;
-use tokio_rustls::TlsConnector;
 
 use crate::messages::{Again, Next, Reply};
 use crate::{Prover, Start};
-
-/// How long it can take until there is a connection to a leader.
-const PATIENCE_FOR_CONNECTION: Duration = Duration::from_secs(10);
 
 /// How long its answer can take. It may have to ask somebody else, or to wait for its disk.
 const PATIENCE_FOR_ANSWER: Duration = Duration::from_secs(60);
@@ -148,25 +144,26 @@ impl fmt::Display for Leader {
 
 /// A connection for one message.
 struct Connection {
-    stream: TlsStream<TcpStream>,
+    stream: Open,
     /// See [`connection`].
     id: [u8; 32],
 }
 
 impl Connection {
     async fn open(leader: &Leader, visitor: &Visitor) -> Result<Self, String> {
-        let host = leader.host();
-        let name = ServerName::try_from(host.clone()).map_err(|e| format!("{host}: {e}"))?;
-        let connect = async {
-            let stream = TcpStream::connect((host.as_str(), leader.port)).await?;
-            let connector = TlsConnector::from(visitor.config());
-            connector.connect(name, stream).await
-        };
-        let stream = timeout(PATIENCE_FOR_CONNECTION, connect).await;
-        let stream = stream
-            .map_err(|_| format!("{leader} does not answer"))?
-            .map_err(|e| format!("{leader}: {}", meaning(&e)))?;
-        let tls = stream.get_ref().1;
+        let to = format!("https://{leader}").parse();
+        let to = to.map_err(|e| format!("{leader}: {e}"))?;
+        let connector = Connector::new(visitor.config(), Connector::PATIENCE);
+        let stream = connector.open(&to).await.map_err(|why| match why {
+            NotOpen::Silent(_) => format!("{leader} does not answer"),
+            NotOpen::Closed(e) => format!(
+                "{leader} closes connections before they are open: {}. It may have more of them \
+                 than it has time for",
+                last_cause(&*e)
+            ),
+            NotOpen::Failed(e) => format!("{leader}: {}", meaning(&*e)),
+        })?;
+        let tls = stream.tls();
         // Another service may not even look at what we have asked for.
         if tls.alpn_protocol() != Some(LOGIN_PROTOCOL) {
             return Err(format!("{leader}: {NO_LOGIN}"));
@@ -207,7 +204,7 @@ impl Connection {
         leader: &Leader,
         message: Vec<u8>,
     ) -> Result<(StatusCode, Bytes), Box<dyn std::error::Error + Send + Sync>> {
-        let (mut sender, connection) = http1::handshake(TokioIo::new(self.stream)).await?;
+        let (mut sender, connection) = http1::handshake(self.stream).await?;
         let request = Request::post(LOGIN_PATH)
             .header(header::HOST, leader.to_string())
             .header(header::CONTENT_TYPE, "application/json")
@@ -231,10 +228,10 @@ impl Connection {
 }
 
 /// What an error means for somebody who wants to log in.
-fn meaning(error: &io::Error) -> String {
+fn meaning(error: &(dyn Error + 'static)) -> String {
     use rustls::Error::{AlertReceived, InvalidMessage as Invalid, Other};
-    let tls = error.get_ref().and_then(|e| e.downcast_ref());
-    match tls {
+    let nobody_listens = |e: &io::Error| e.kind() == io::ErrorKind::ConnectionRefused;
+    match causes(error).next() {
         // From the `Visitor`, about the certificate.
         Some(Other(why)) => why.to_string(),
         Some(Invalid(InvalidMessage::InvalidContentType)) => {
@@ -247,11 +244,12 @@ fn meaning(error: &io::Error) -> String {
             | AlertDescription::CertificateRequired,
         )) => NO_LOGIN.into(),
         Some(e) => e.to_string(),
-        None if error.kind() == io::ErrorKind::ConnectionRefused => format!(
-            "nothing listens there ({error}). Does the leader daemon run, and is this its port? If \
-             it has another one, use HOST:PORT"
+        None if causes(error).any(nobody_listens) => format!(
+            "nothing listens there ({}). Does the leader daemon run, and is this its port? If it \
+             has another one, use HOST:PORT",
+            last_cause(error)
         ),
-        None => error.to_string(),
+        None => last_cause(error),
     }
 }
 
@@ -276,7 +274,39 @@ pub fn about_clocks(certificate: &Details, now: SystemTime) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use netanvil_certs::{Clock, Fingerprint, LeaderCa};
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    /// One accepts nobody, and another one hangs up on everybody.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_hears_that_it_gets_no_connection() {
+        let nobody = LeaderCa::Fingerprint(Fingerprint::of(b"a CA"));
+        let visitor = Visitor::new(nobody, Clock::system());
+        for (accepts, expected) in [
+            (false, "does not answer"),
+            (true, "closes connections before they are open: "),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let leader = Leader::parse(&addr, 0).unwrap();
+            let hang_up = async {
+                loop {
+                    match accepts {
+                        true => drop(listener.accept().await.unwrap()),
+                        false => std::future::pending().await,
+                    }
+                }
+            };
+            let opened = tokio::select! {
+                opened = Connection::open(&leader, &visitor) => opened,
+                never = hang_up => never,
+            };
+            let error = opened.map(|_| ()).unwrap_err();
+            assert!(error.starts_with(&format!("{addr} {expected}")), "{error}");
+        }
+    }
 
     #[test]
     fn a_leader_has_a_host_and_a_port() {

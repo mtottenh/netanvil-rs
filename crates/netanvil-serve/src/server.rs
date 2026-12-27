@@ -272,7 +272,7 @@ pub(crate) async fn over_tls(
             Ok((stream, None)) => stream,
             Ok((stream, Some(door))) => {
                 slot.place.log_in();
-                return door::converse(stream, address, door, &guard.limits).await;
+                return door::converse(stream, address, door, &slot.place, &guard.limits).await;
             }
             Err((why, stream)) => {
                 guard.audit.record_no_connection(address, &why);

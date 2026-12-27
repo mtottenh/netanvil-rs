@@ -109,7 +109,7 @@ impl Audit {
     pub const LONGEST_REASON: usize = 500;
 
     /// So long is a line about a signal or a refusal at most, in bytes.
-    pub const LONGEST_LINE: usize = 810;
+    pub const LONGEST_LINE: usize = 870;
 
     /// From so many networks, refused logins are told apart within that time. Everybody
     /// can send one, so there have to be fewer lines than somebody could cause.
@@ -944,8 +944,22 @@ mod tests {
         let written = Written::new();
         // All that he can choose is as long as possible, also in the form in which it is written.
         let mark = format!("netanvil:signal:{}", "m".repeat(Name::MAX_LENGTH));
+        let asked = || {
+            let mut asked = one_of(
+                &ca,
+                &"0123456789abcdef".repeat(2),
+                &mark,
+                Permission::PushSignal,
+            );
+            Arc::get_mut(&mut asked.client).unwrap().address =
+                "[2001:db8:1111:2222:3333:4444:5555:6666]:54321"
+                    .parse()
+                    .unwrap();
+            asked.method = Method::DELETE;
+            asked
+        };
         let of_one = [(); 4].map(|()| {
-            let mut asked = one_of(&ca, "1234567890abcdef", &mark, Permission::PushSignal);
+            let mut asked = asked();
             asked.path = format!("/tests/{}/signal", "%C3%A4".repeat(1000));
             asked.test = Some("\u{e4}".repeat(1000));
             asked
@@ -960,7 +974,7 @@ mod tests {
                 written.audit.record(one, &named(n));
                 // What was there before, too.
                 written.audit.record(one, &named(n / 2));
-                let mut refused = one_of(&ca, "1234567890abcdef", &mark, Permission::PushSignal);
+                let mut refused = asked();
                 refused.path = format!("/{n}{}", "x".repeat(1000));
                 refused.test = Some(format!("{n}{}", "\u{7f}".repeat(1000)));
                 let why = Refused::forbidden(why.clone());

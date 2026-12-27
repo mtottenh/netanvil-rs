@@ -2,7 +2,7 @@
 //! that are not usable agents.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,7 @@ use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, ReportRequest, RevokedRequest, StartRequest,
     StopRequest, TestRef, TestRequest, PROTOCOL_VERSION,
 };
-use netanvil_serve::{Access, ClientTls, Kind, Port, ServerTls, Usage};
+use netanvil_serve::{Access, ClientTls, Connector, Kind, Port, ServerTls, Usage};
 use netanvil_test_servers::recording;
 use netanvil_types::{NodeId, NodeInfo, NodeState, Placement, RateConfig, TestConfig};
 use rustls::{ServerConnection, StreamOwned};
@@ -53,7 +53,7 @@ fn run(
         test_id: "test".into(),
         leader_id: "leader".into(),
     };
-    let client = HttpNodeClient::new(leader).unwrap();
+    let client = HttpNodeClient::new(leader);
     let mut coordinator = DistributedCoordinator::new(client, vec![agent.into()], config, test);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(coordinator.run()).map_err(|e| e.to_string())
@@ -154,7 +154,7 @@ async fn an_answer_with_any_number_of_values_is_not_read() {
                 body.len()
             );
         });
-        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap();
+        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent));
         let test = TestRef {
             test_id: "test".into(),
             leader_id: "leader".into(),
@@ -233,7 +233,7 @@ async fn another_agent_cannot_answer_in_the_middle_of_a_test() {
             }
         });
         let leader = machine.client(Kind::Leader, Kind::Agent);
-        let client = HttpNodeClient::new(leader).unwrap();
+        let client = HttpNodeClient::new(leader);
         for (turn, expected) in expected.into_iter().enumerate() {
             let answer = client.describe(&addr).await;
             let known = client.certificate(&addr).and_then(|c| c.name);
@@ -444,7 +444,7 @@ fn an_open_connection_is_worth_no_more_than_the_certificates() {
     for (change, look, expected) in cases {
         let pair = Pair::new();
         let addr = pair.start_agent();
-        let client = HttpNodeClient::new(pair.leader.clone()).unwrap();
+        let client = HttpNodeClient::new(pair.leader.clone());
         let describe = || rt.block_on(client.describe(&addr));
         describe().unwrap();
         change(&pair);
@@ -544,7 +544,7 @@ fn a_test_that_outlasts_a_certificate_does_not_begin() {
     }
     // Nor has the agent got anything.
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let client = HttpNodeClient::new(pair.leader.clone()).unwrap();
+    let client = HttpNodeClient::new(pair.leader.clone());
     let agent = rt.block_on(client.describe(&agent)).unwrap();
     assert_eq!(agent.busy_with, None);
 }
@@ -673,11 +673,155 @@ fn a_silent_peer_is_given_up() {
         let _ = stream.read(&mut [0; 4096]);
         asked.push(stream);
     });
-    for addr in [addr, speechless] {
+    for (addr, expected) in [
+        (addr, "it says nothing for 4.75 s"),
+        (speechless, "no answer within 5s"),
+    ] {
         let asked = Instant::now();
         let error = error_about(&addr);
-        assert!(error.contains("no answer"), "{error}");
+        assert!(error.contains(&format!("{addr}: {expected}")), "{error}");
         assert!(asked.elapsed() < Duration::from_secs(20));
+    }
+}
+
+/// What an agent does with a connection if it has more of them than it has time for.
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    Served,
+    /// It never looks at it.
+    Ignored,
+    /// It makes room for another one.
+    Closed,
+}
+
+/// Passes connections on to `agent`, except for those with another fate. There are never more
+/// than these. Returns the address.
+fn busy(agent: String, fates: &'static [Fate]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut waiting = Vec::new();
+        let all = fates.iter().chain(std::iter::repeat(&Fate::Ignored));
+        for (leader, &fate) in listener.incoming().map(Result::unwrap).zip(all) {
+            if fate == Fate::Closed {
+                // Something is unread, so the system resets it.
+                assert_eq!(leader.peek(&mut [0]).unwrap(), 1);
+                continue;
+            }
+            if fate == Fate::Ignored {
+                waiting.push(leader);
+                continue;
+            }
+            let agent = TcpStream::connect(&agent).unwrap();
+            let both = [&leader, &agent].map(|stream| stream.try_clone().unwrap());
+            for (mut from, mut to) in both.into_iter().zip([agent, leader]) {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    addr
+}
+
+/// It is that for all of its requests.
+#[test]
+fn a_test_needs_one_connection_that_is_open() {
+    use Fate::{Closed, Ignored, Served};
+    for fates in [
+        &[Closed, Ignored, Served][..],
+        &[Ignored, Served],
+        &[Ignored, Ignored, Closed, Closed, Ignored, Served],
+    ] {
+        let pair = Pair::new();
+        let addr = busy(pair.start_agent(), fates);
+        let test = for_seconds(1, "http://127.0.0.1:1/");
+        run(test, pair.leader.clone(), &addr).unwrap();
+    }
+}
+
+/// The agent can have done what it says. A connection that ends before one goes out only
+/// gives way to the next one.
+#[test]
+fn a_command_goes_out_once() {
+    let (send, begun) = std::sync::mpsc::channel();
+    let agent = agent_like(move |mut stream| {
+        let mut first = [0];
+        if stream.read_exact(&mut first).is_ok() {
+            send.send(first).unwrap();
+        }
+    });
+    let addr = busy(
+        agent,
+        &[Fate::Closed, Fate::Served, Fate::Served, Fate::Served],
+    );
+    let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent));
+    let request = RateRequest {
+        test: TestRef {
+            test_id: "none".into(),
+            leader_id: "leader".into(),
+        },
+        seq: 1,
+        rps: 1.0,
+        max_requests: None,
+        heard_ms: 0,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let error = runtime.block_on(client.set_rate(&addr, &request));
+    let error = error.unwrap_err().to_string();
+    let expected = "it closed the connection before all of its answer was there";
+    assert!(error.starts_with(expected), "{error}");
+    assert_eq!(begun.try_iter().collect::<Vec<_>>(), [*b"P"]);
+}
+
+/// Nobody in a large fleet answers. No connection is left of a request that was given up.
+#[tokio::test(start_paused = true)]
+async fn a_leader_opens_few_more_connections_to_a_silent_fleet() {
+    const AGENTS: usize = 100;
+    let fleet = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = fleet.local_addr().unwrap().port();
+    let addrs: Vec<_> = (1..=AGENTS)
+        .map(|i| format!("127.0.0.{i}:{port}"))
+        .collect();
+    let client = HttpNodeClient::new(Pair::new().leader);
+    let second = Duration::from_secs(1);
+    // The first two are like questions in the middle of a test, and the last one like that of
+    // a leader that looks for its agents.
+    for (patience, expected) in [
+        (second, second),
+        (second, second),
+        (5 * second, Duration::from_millis(4750)),
+    ] {
+        let open = std::cell::RefCell::new(Vec::new());
+        let accept = async {
+            loop {
+                let stream = fleet.accept().await.unwrap();
+                open.borrow_mut().push(stream);
+            }
+        };
+        let looks = addrs
+            .iter()
+            .map(|addr| tokio::time::timeout(patience, client.describe(addr)));
+        let begun = tokio::time::Instant::now();
+        let answers = tokio::select! {
+            answers = futures::future::join_all(looks) => answers,
+            () = accept => unreachable!(),
+        };
+        assert_eq!(begun.elapsed(), expected);
+        for answer in answers {
+            let error = answer.map(|answer| answer.unwrap_err().to_string());
+            let expected = (patience > expected).then_some("it says nothing for 4.75 s");
+            assert_eq!(error.ok().as_deref(), expected);
+        }
+        let open = open.into_inner();
+        assert_eq!(open.len(), AGENTS + Connector::MORE);
+        for (mut stream, _) in open {
+            // It ends after the first message.
+            tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        }
     }
 }
 
@@ -838,7 +982,7 @@ async fn a_leader_reads_no_more_of_an_answer_than_it_needs() {
     ] {
         let addr = &agent_that_says(status);
         let leader = testing::client(Kind::Leader, Kind::Agent);
-        let client = HttpNodeClient::new(leader).unwrap();
+        let client = HttpNodeClient::new(leader);
         for (command, answer, expected) in [
             ("info", client.describe(addr).await.map(drop), too_long),
             (

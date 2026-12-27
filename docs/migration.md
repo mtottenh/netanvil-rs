@@ -210,6 +210,10 @@ to get the old number, which was the number of CPUs minus 2.
   all of them.
 - **`agent` and `leader-server` end with 2 if a certificate is missing** or cannot be
   used, as the other commands do. It was 1.
+- **A leader uses no proxy from the environment any more**, such as that in `http_proxy`,
+  and follows no redirects, neither for its agents nor for external metrics. If it only
+  reaches them through a proxy, it needs a route to them or a tunnel, which passes the
+  connections on as they are.
 
 ### Results and metrics
 

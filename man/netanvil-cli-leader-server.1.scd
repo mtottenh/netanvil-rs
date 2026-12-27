@@ -188,9 +188,18 @@ If a proxy or a tunnel runs on this machine, everybody who comes through it has 
 address, for which the daemon has no limit. So let the proxy limit how many connections one
 address can have and open. Otherwise a single stranger can keep all others from logging in.
 
-Strangers with thousands of addresses can open so many connections that others wait, mostly
-those who come from an address for the first time. A firewall that only lets through the
-networks of your users prevents that.
+Strangers with thousands of addresses can open so many connections that the daemon has no time
+for all, and closes some before they are open. That hardly concerns anybody from whose address
+somebody has logged in or shown a certificate since the daemon was started (it remembers 1024
+of them). Everybody else has to try again. *netanvil-cli login* and *netanvil-cli watch* do that
+by themselves for 10 seconds. With another program, first repeat a request that only reads
+something, until there is an answer:
+
+	curl --cacert ca.crt --cert client.crt --key client.key --connect-timeout 2 --retry 20 --retry-delay 1 --retry-all-errors https://leader:8080/tests
+
+On the machine on which this was measured, every second connection from a new address got
+through with 1,500 new ones per second, and every fifth with 5,000. A firewall that only lets
+through the networks of your users prevents all of that.
 
 # AUDIT LOG
 
@@ -222,7 +231,7 @@ end of the minute, so it can come after others with a later _time_. _left\_out_ 
 many there were in between. A signal with another name or for another test is not the
 same. If there are more than 100 different ones of one person within a minute, with however
 many certificates, all further signals share one line per minute, and so do all further
-refusals. So signals and refusals of one person add at most 120 MB a day. Refused logins
+refusals. So signals and refusals of one person add at most 130 MB a day. Refused logins
 from one network always count as the same, as everybody can send one. The lines that still
 wait for the end of a minute are written when the daemon is stopped, and are lost if it is
 killed.

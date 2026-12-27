@@ -23,6 +23,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConnection, StreamOwned};
 use serde_json::{json, Value};
+use tokio::io::copy_bidirectional;
+use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 
 /// A bound for the test, and nothing that it measures.
@@ -747,6 +749,28 @@ async fn a_login_that_waits_for_the_disk_delays_nobody_else() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     audit.open().write_all(b"\n").unwrap();
     reader.join().unwrap();
+}
+
+/// It is as with a leader to which more strangers connect than it has time for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_login_goes_on_when_connections_are_closed_or_ignored() {
+    let daemon = Daemon::new();
+    let key = SshKeyPair::ed25519();
+    daemon.add("ann", Kind::Viewer, key.proof());
+    let way = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader = Leader::parse(&way.local_addr().unwrap().to_string(), 0).unwrap();
+    let addr = daemon.addr;
+    tokio::spawn(async move {
+        drop(way.accept().await.unwrap());
+        let _ignored = way.accept().await.unwrap();
+        let (mut third, _) = way.accept().await.unwrap();
+        let mut leader = tokio::net::TcpStream::connect(addr).await.unwrap();
+        copy_bidirectional(&mut third, &mut leader).await
+    });
+    let request = NewKey::new().unwrap().request().unwrap();
+    let (visitor, mut prover) = (daemon.visitor(), Signs(&key, Parts::default()));
+    let login = leader.log_in(&visitor, "ann", request, &mut prover);
+    login.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

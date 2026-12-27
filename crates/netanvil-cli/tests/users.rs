@@ -739,7 +739,10 @@ impl Door for Rude {
         self.0.door()
     }
 
-    fn answer(&self, _: Visit) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+    fn answer(
+        &self,
+        _: Visit,
+    ) -> Pin<Box<dyn Future<Output = Result<Answer, Refused>> + Send + '_>> {
         Box::pin(async { Err(Refused::forbidden("go away\u{1b}[2J\u{7}")) })
     }
 }

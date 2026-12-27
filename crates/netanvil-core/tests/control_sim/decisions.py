@@ -32,16 +32,18 @@ def recorded_tests():
     """Per package, the test files that build controllers through the recorder."""
     found = collections.defaultdict(list)
     crates = os.path.join(HERE, "../../..")
-    paths = [
-        path
-        for pattern in ("*/tests/*.rs", "*/tests/*/main.rs")
-        for path in glob.glob(pattern, root_dir=crates)
-    ]
+    # A test is one file, or a folder with a main.rs and more files.
+    paths = glob.glob("*/tests/*.rs", root_dir=crates)
+    for main in glob.glob("*/tests/*/main.rs", root_dir=crates):
+        pattern = os.path.join(os.path.dirname(main), "**/*.rs")
+        paths += glob.glob(pattern, root_dir=crates, recursive=True)
     for path in sorted(paths):
         with open(os.path.join(crates, path), encoding="utf-8") as file:
             if INCLUDES.search(file.read()):
                 package, _, name = path.split(os.sep)[:3]
-                found[package].append(name.removesuffix(".rs"))
+                name = name.removesuffix(".rs")
+                if name not in found[package]:
+                    found[package].append(name)
     return found
 
 

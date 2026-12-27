@@ -21,10 +21,10 @@ use netanvil_proto::LiveView;
 use netanvil_serve::Name;
 use netanvil_types::{
     ClientSignal, ControllerInfo, ControllerType, FirstErrors, HeaderCounts, HeaderValues,
-    HoldCommand, MetricsSource, MetricsSummary, NetAnvilError, NodeId, NodeInfo, NodeState,
-    PacketCounterDeltas, Placement, PluginConfig, PluginLimits, PluginType, RateConfig,
-    RateController, RateDecision, ResponseSignalConfig, SaturationAssessment, SaturationInfo,
-    TestConfig, WorkerDrops,
+    HoldCommand, HttpProtocolConfig, MetricsSummary, NetAnvilError, NodeId, NodeInfo, NodeState,
+    PacketCounterDeltas, Placement, PluginConfig, PluginLimits, PluginType, ProtocolConfig,
+    RateConfig, RateController, RateDecision, ResponseSignalConfig, SaturationAssessment,
+    SaturationInfo, TestConfig, WorkerDrops,
 };
 use recorder::build_rate_controller;
 use serde_json::json;
@@ -321,7 +321,8 @@ impl Fake {
             last: 5.0,
             last_at: window.elapsed_secs,
         };
-        for signal in &self.config.as_ref()?.config.response_signal_headers {
+        let http = self.config.as_ref()?.config.protocol.http()?;
+        for signal in &http.response_signal_headers {
             window.signals.insert(signal.signal_name().into(), load);
         }
         if target_rps > self.capacity_at(Instant::now()) {
@@ -1351,8 +1352,8 @@ async fn the_live_view_has_the_waits_for_connections_of_all_agents() {
     };
     let cluster = Cluster::of(&[near, far]);
     let seen = run(&cluster, coordinator(&cluster, config(9))).await;
-    let window = seen.progress.iter().filter_map(|view| view.window.as_ref());
-    let s = &window.last().unwrap().saturation;
+    let mut windows = seen.progress.iter().rev().filter_map(|v| v.window.as_ref());
+    let s = &windows.next().unwrap().saturation;
     let near = |ms: Option<f64>, expected: f64| {
         let ms = ms.unwrap();
         assert!((ms - expected).abs() < 0.1, "{ms}, not {expected}");
@@ -1680,22 +1681,54 @@ async fn slow_answers_do_not_keep_an_agent_from_its_share_of_the_requests() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn what_the_leader_does_is_not_left_to_the_agents() {
+async fn agents_get_all_options_but_those_that_the_leader_acts_on() {
+    let config = json!({
+        // What an agent needs to know.
+        "targets": ["http://a/"],
+        "duration": "3s",
+        "scheduler": {"Poisson": {"seed": 1}},
+        "cores": 2,
+        "timeout": "4s",
+        "max_in_flight": 5,
+        "warmup": "1s",
+        "drain_timeout": "6s",
+        "spin": false,
+        "plugin": {"plugin_type": "Lua", "source": ""},
+        "protocol": {"type": "Http", "method": "PUT"},
+        "event_log": {"output_dir": "events"},
+        // What the leader does itself.
+        "rate": {"type": "Static", "rps": 7.0},
+        "control_interval": "2s",
+        "external_metrics": {"url": "http://127.0.0.1:1/", "field": "load"},
+        "max_requests": 1000,
+        "max_errors": 8,
+        "max_refused": 9,
+        "max_bytes": 10_000_000,
+        "control_trace": "trace.jsonl",
+        "criteria": ["rps > 1"],
+    });
+    const OF_THE_LEADER: [&str; 9] = [
+        "rate",
+        "control_interval",
+        "external_metrics",
+        "max_requests",
+        "max_errors",
+        "max_refused",
+        "max_bytes",
+        "control_trace",
+        "criteria",
+    ];
+    let json = |config: &TestConfig| serde_json::to_value(config).unwrap();
+    let config: TestConfig = serde_json::from_value(config).unwrap();
+    let (given, default) = (json(&config), json(&TestConfig::default()));
     let cluster = Cluster::of(&[agent("a")]);
-    let config = TestConfig {
-        external_metrics: Some(MetricsSource {
-            url: "http://127.0.0.1:1/".into(),
-            field: "load".into(),
-        }),
-        control_trace: Some("trace.jsonl".into()),
-        max_refused: Some(1),
-        ..config(3)
-    };
     run(&cluster, coordinator(&cluster, config)).await;
-    let sent = cluster.get("a").config.unwrap().config;
-    assert_eq!(sent.external_metrics, None);
-    assert_eq!(sent.control_trace, None);
-    assert_eq!(sent.max_refused, None);
+    let sent = json(&cluster.get("a").config.unwrap().config);
+    for (name, given) in given.as_object().unwrap() {
+        assert_ne!(*given, default[name], "{name} has to be set for this test");
+        let is_passed_on = !OF_THE_LEADER.contains(&name.as_str());
+        assert_eq!(sent[name] == *given, is_passed_on, "{name}: {}", sent[name]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2294,11 +2327,14 @@ async fn the_controller_sees_windows_of_the_live_agents() {
     };
     let cluster = Cluster::of(&[agent("a"), fails]);
     let config = TestConfig {
-        response_signal_headers: vec![ResponseSignalConfig {
-            header: "load".into(),
-            signal_name: None,
-            aggregation: Default::default(),
-        }],
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            response_signal_headers: vec![ResponseSignalConfig {
+                header: "load".into(),
+                signal_name: None,
+                aggregation: Default::default(),
+            }],
+            ..Default::default()
+        }),
         ..config(20)
     };
     let recorded = Arc::new(Mutex::new(Recorded::default()));
@@ -2763,8 +2799,11 @@ async fn an_agent_cannot_make_a_result_larger_than_the_test_allows() {
     };
     let cluster = Cluster::of(&[agent("a"), floods("b"), floods("c")]);
     let mut config = config(10);
-    config.tracked_response_headers = vec!["x-cache".into()];
-    config.response_signal_headers = serde_json::from_value(json!([{"header": "load"}])).unwrap();
+    config.protocol = ProtocolConfig::Http(HttpProtocolConfig {
+        tracked_response_headers: vec!["x-cache".into()],
+        response_signal_headers: serde_json::from_value(json!([{"header": "load"}])).unwrap(),
+        ..Default::default()
+    });
     let largest = Rc::new(RefCell::new(0));
     let mut leader = coordinator(&cluster, config);
     let seen = largest.clone();

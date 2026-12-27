@@ -57,7 +57,7 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
         timeout: Some(Duration::from_secs(30)),
         drain_timeout: Some(Duration::from_millis(500)),
         control_interval: Duration::from_secs(1),
-        protocol: Some(protocol),
+        protocol,
         ..Default::default()
     }
 }
@@ -306,7 +306,7 @@ fn connections_to_removed_targets_are_closed_during_the_test() {
     let kept = recording::tcp_echo();
     let mut config = config(&[removed], tcp());
     config.duration = Duration::from_secs(3);
-    config.connections.max_connections = Some(1);
+    config.protocol.connections_mut().unwrap().max_connections = Some(1);
     let (tx, rx) = flume::unbounded();
     let updates = std::thread::spawn({
         let kept = kept.addr.to_string();
@@ -331,7 +331,7 @@ fn the_connection_limit_applies() {
     for protocol in [tcp(), redis()] {
         let (addr, accepted) = silent_tcp();
         let mut config = config(&[addr], protocol);
-        config.connections.max_connections = Some(3);
+        config.protocol.connections_mut().unwrap().max_connections = Some(3);
         assert_eq!(result_of(config).abandoned_requests, 100);
         assert_eq!(accepted.load(SeqCst), 3);
     }

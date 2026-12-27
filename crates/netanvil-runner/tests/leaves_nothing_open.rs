@@ -58,7 +58,7 @@ fn config(target: SocketAddr, protocol: ProtocolConfig) -> TestConfig {
         timeout: Some(Duration::from_secs(30)),
         drain_timeout: Some(Duration::from_millis(200)),
         control_interval: Duration::from_secs(1),
-        protocol: Some(protocol),
+        protocol,
         ..Default::default()
     }
 }

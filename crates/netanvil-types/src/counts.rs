@@ -135,8 +135,29 @@ impl Counts {
 
     /// Requests whose exchange with the target failed: errors of no other kind.
     pub fn broken(&self) -> u64 {
-        let known = self.rejected + self.not_connected + self.timeouts + self.client_errors;
-        self.errors.saturating_sub(known)
+        // Without `..`, as another part of the errors has to be left out here.
+        let Self {
+            errors,
+            rejected,
+            not_connected,
+            timeouts,
+            client_errors,
+
+            // Not one kind of errors, but parts of several.
+            unanswered: _,
+            not_issued: _,
+            // Not errors.
+            requests: _,
+            generator_errors: _,
+            in_flight_drops: _,
+            bytes_sent: _,
+            bytes_received: _,
+            md5_mismatches: _,
+            event_log_drops: _,
+            connection_wait_ns: _,
+            fast_open: _,
+        } = *self;
+        errors.saturating_sub(rejected + not_connected + timeouts + client_errors)
     }
 
     /// Fraction of the requests that failed, `None` without requests.

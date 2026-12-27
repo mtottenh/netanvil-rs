@@ -90,7 +90,8 @@ fn wrapped<G>(
 where
     G: RequestGenerator<Spec = HttpRequestSpec> + 'static,
 {
-    let method = config.method.parse().expect("valid HTTP method");
+    let http = config.protocol.http().expect("a test over HTTP");
+    let method = http.method.parse().expect("valid HTTP method");
     let inner = netanvil_http::generator_factory(config.targets.clone(), method, None);
     Box::new(move |core| Box::new(wrap(inner(core))))
 }
@@ -477,7 +478,7 @@ fn errors_with(status: u16, error_threshold: Option<u16>) -> (u64, u64) {
     let _sim = Sim::start();
     let mut config = config(100.0, secs(3), 1);
     if let Some(threshold) = error_threshold {
-        config.error_threshold = threshold;
+        config.protocol.http_mut().unwrap().error_threshold = threshold;
     }
     let target = target_of(
         &config,

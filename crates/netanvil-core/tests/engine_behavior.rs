@@ -24,8 +24,8 @@ use netanvil_clock::{owned, thread};
 use netanvil_core::{TestResult, WorkerCommand, WorkersObserver, WorkersUpdate};
 use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
-    ClientSignal, ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand,
-    HttpRequestSpec, NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator,
+    ClientSignal, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
+    NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator,
     SaturationAssessment, SaturationInfo, ServerSignal, TestConfig, TimingBreakdown,
 };
 
@@ -157,7 +157,6 @@ fn engine_runs_constant_rate_test_with_correct_request_count() {
         rate: RateConfig::Static { rps: 200.0 },
         cores: 2,
         control_interval: secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 
@@ -184,7 +183,6 @@ fn engine_records_latency_percentiles() {
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
         control_interval: secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 
@@ -211,7 +209,6 @@ fn engine_tracks_errors() {
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
         control_interval: secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 
@@ -236,7 +233,6 @@ fn engine_scales_across_cores() {
             rate: RateConfig::Static { rps: 200.0 },
             cores,
             control_interval: secs(1),
-            connections: ConnectionConfig::default(),
             ..Default::default()
         };
 
@@ -261,7 +257,6 @@ fn engine_step_rate_changes_throughput() {
         },
         cores: 2,
         control_interval: secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 
@@ -616,6 +611,44 @@ fn a_panicking_factory_fails_the_test() {
         .unwrap_err();
     assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
     assert_eq!(sim.elapsed(), Duration::ZERO);
+}
+
+/// It can be that of a plugin, or have what the target sent.
+#[test]
+fn the_error_of_a_failed_test_is_one_line_of_the_log() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || Written(writer.clone()))
+        .finish();
+    let test = http_test(an_hour_at(100.0), |_| MockExecutor::instant()).generator_factory(
+        Box::new(|_| generator(|_| panic!("deliberate \x1b[31mX\nFORGED"))),
+    );
+    // The control loop runs on this thread.
+    let error = tracing::subscriber::with_default(subscriber, || test.run().unwrap_err());
+    assert!(error.to_string().contains("\nFORGED"), "{error}");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let mut lines = log.lines().filter(|line| line.contains("FORGED"));
+    let line = lines.next().expect(&log);
+    assert!(
+        line.contains("test failed, stopping all threads")
+            && line.contains(r"deliberate \u{1b}[31mX\nFORGED"),
+        "{line:?}"
+    );
+    assert_eq!(lines.next(), None);
+}
+
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -1166,7 +1199,6 @@ fn released_controller_continues_from_the_held_rate() {
         rate,
         cores: 1,
         control_interval: secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 

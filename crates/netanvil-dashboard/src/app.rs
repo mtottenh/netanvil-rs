@@ -509,7 +509,7 @@ impl App {
                 problems.chain(members()).collect()
             }
             Screen::Members | Screen::Latency => members().collect(),
-            Screen::Failures => Kind::ALL.into_iter().map(Item::Kind).collect(),
+            Screen::Failures => Kind::ALL.iter().copied().map(Item::Kind).collect(),
             Screen::Control => Vec::new(),
             Screen::Log => self.rows().iter().map(|r| Item::Line(r.line)).collect(),
         }
@@ -533,7 +533,7 @@ impl App {
         let figures = self.figures();
         let failed = |kind| figures.and_then(|f| f.failed(kind)).unwrap_or_default();
         // The first of those that are equal.
-        let kinds = Kind::ALL.into_iter().rev();
+        let kinds = Kind::ALL.iter().copied().rev();
         kinds.max_by_key(|kind| failed(*kind).total)
     }
 

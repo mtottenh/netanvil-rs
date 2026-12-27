@@ -58,7 +58,7 @@ impl SharedState {
     /// Set what changes to the test that is about to run are checked against.
     pub fn set_test(&self, config: &TestConfig) {
         let mut inner = self.inner.lock().unwrap();
-        inner.protocol = Some(config.protocol_kind());
+        inner.protocol = Some(config.protocol.kind());
         inner.body_length = config.body_length();
         inner.target_changes = None;
     }

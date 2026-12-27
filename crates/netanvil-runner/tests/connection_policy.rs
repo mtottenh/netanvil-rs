@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::recording;
-use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, ConnectionPolicy, HttpProtocolConfig, ProtocolConfig, RateConfig, TestConfig,
+};
 
 /// The numbers of requests and of connections in a test with this policy.
 fn requests_and_connections(connection_policy: ConnectionPolicy) -> (usize, usize) {
@@ -16,14 +18,17 @@ fn requests_and_connections(connection_policy: ConnectionPolicy) -> (usize, usiz
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
         timeout: Some(Duration::from_secs(10)),
-        connections: ConnectionConfig {
-            connection_policy,
-            // A slow machine sends requests at the same time, which would need
-            // more connections than the policy.
-            max_connections: Some(1),
-            ..Default::default()
-        },
         control_interval: Duration::from_secs(1),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            connections: ConnectionConfig {
+                connection_policy,
+                // A slow machine sends requests at the same time, which would need
+                // more connections than the policy.
+                max_connections: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let result = run(config, Hooks::new()).unwrap();

@@ -11,7 +11,7 @@ use netanvil_certs::testing::{self, Machine, OpenCa};
 use netanvil_certs::{Ca, ClientFiles, Dir, Places, Scope, ServerFiles};
 use netanvil_proto::cluster::*;
 use netanvil_serve::{Access, Caller, ClientTls, Kind, Port, Serial, ServerTls};
-use netanvil_test_servers::recording;
+use netanvil_test_servers::{json, recording};
 use netanvil_types::{Placement, RateConfig, TestConfig};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -74,7 +74,7 @@ impl Leader {
         let request = self.client.post(format!("{}{path}", self.agent)).json(body);
         let answer = request.send().map_err(|e| format!("{e:?}"))?;
         let status = answer.status().as_u16();
-        let body: Value = answer.json().unwrap();
+        let body: Value = json::read(answer.text().unwrap()).unwrap();
         match status {
             200 => Ok(serde_json::from_value(body).unwrap()),
             _ => Err(format!("{status} {}", body["error"].as_str().unwrap())),
@@ -158,7 +158,7 @@ impl Leader {
             .send();
         let answer = answer.unwrap();
         assert_eq!(answer.status(), 404);
-        let body: Value = answer.json().unwrap();
+        let body: Value = json::read(answer.text().unwrap()).unwrap();
         body["error"].as_str().unwrap().into()
     }
 }

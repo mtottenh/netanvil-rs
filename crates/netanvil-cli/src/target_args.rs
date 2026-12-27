@@ -6,8 +6,8 @@ use anyhow::Result;
 
 use netanvil_types::parse::{format_duration, parse_duration};
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, CountDistribution, DnsMode, HttpVersion, InFlightCap,
-    TestConfig, TlsClientConfig,
+    ConnectionConfig, ConnectionPolicy, CountDistribution, DnsMode, HttpProtocolConfig,
+    HttpVersion, InFlightCap, Secret, TlsClientConfig,
 };
 
 use crate::parsing::{distribution, parse_bandwidth, parse_http_version, ConnectionPolicyName};
@@ -21,7 +21,7 @@ fn help_for_timeout() -> String {
 }
 
 fn help_for_connect_timeout() -> String {
-    let default = format_duration(ConnectionConfig::default().connect_timeout);
+    let default = format_duration(HttpProtocolConfig::default().connect_timeout);
     format!(
         "Limit on opening an HTTP connection: name resolution, TCP connect and TLS handshake \
          together [default: {default}]"
@@ -57,25 +57,23 @@ fn help_for_persistent_ratio() -> String {
     )
 }
 
+/// For all protocols.
 #[derive(clap::Args)]
 #[command(next_help_heading = "Connections to the target")]
-pub struct TargetArgs {
-    /// HTTP version: "1.1", "2" (over TLS), "2c" (without TLS), or "auto" to
-    /// let the server choose
-    #[arg(long, default_value = "1.1", value_parser = parse_http_version)]
-    http_version: HttpVersion,
-
+pub struct LimitArgs {
     #[arg(long, value_parser = parse_duration, help = help_for_timeout())]
-    timeout: Option<Duration>,
-
-    #[arg(long, value_parser = parse_duration, help = help_for_connect_timeout())]
-    connect_timeout: Option<Duration>,
-
-    #[arg(long, help = help_for_max_connections())]
-    max_connections: Option<usize>,
+    pub timeout: Option<Duration>,
 
     #[arg(long, default_value = "auto", help = help_for_max_in_flight())]
-    max_in_flight: InFlightCap,
+    pub max_in_flight: InFlightCap,
+}
+
+/// For the protocols that have connections.
+#[derive(clap::Args)]
+#[command(next_help_heading = "Connections to the target")]
+pub struct ConnectionArgs {
+    #[arg(long, help = help_for_max_connections())]
+    max_connections: Option<usize>,
 
     /// When connections are used again: "keepalive" (always), "always-new" (a
     /// connection per request), "no-reuse" (the same, but the old ones stay
@@ -92,6 +90,25 @@ pub struct TargetArgs {
     #[arg(long, value_parser = distribution::<u32>)]
     conn_lifetime: Option<CountDistribution>,
 
+    /// Open connections with TCP Fast Open: the first request, or with TLS the
+    /// start of the handshake, leaves together with the SYN if the target has
+    /// handed out a cookie before
+    #[arg(long)]
+    tcp_fast_open: bool,
+}
+
+/// How HTTP connects.
+#[derive(clap::Args)]
+#[command(next_help_heading = "Connections to the target")]
+pub struct HttpClientArgs {
+    /// HTTP version: "1.1", "2" (over TLS), "2c" (without TLS), or "auto" to
+    /// let the server choose
+    #[arg(long, default_value = "1.1", value_parser = parse_http_version)]
+    http_version: HttpVersion,
+
+    #[arg(long, value_parser = parse_duration, help = help_for_connect_timeout())]
+    connect_timeout: Option<Duration>,
+
     /// Limit on receiving from HTTP targets in bits per second, like a slow
     /// modem: "56k", "1.5m" or a plain number
     #[arg(long, value_parser = parse_bandwidth)]
@@ -101,12 +118,6 @@ pub struct TargetArgs {
     /// "prefer-v6" to try those first [default: as resolved]
     #[arg(long)]
     dns_mode: Option<DnsMode>,
-
-    /// Open connections with TCP Fast Open: the first request, or with TLS the
-    /// start of the handshake, leaves together with the SYN if the target has
-    /// handed out a cookie before
-    #[arg(long)]
-    tcp_fast_open: bool,
 
     /// PEM file with the CA certificates to trust for https:// targets instead
     /// of the system's
@@ -139,28 +150,33 @@ pub struct TargetArgs {
     target_no_resumption: bool,
 }
 
-impl TargetArgs {
-    /// Files are read here, so that agents do not need them.
-    pub fn apply(self, config: &mut TestConfig) -> Result<()> {
-        config.http_version = self.http_version;
-        config.timeout = self.timeout;
-        if let Some(connect_timeout) = self.connect_timeout {
-            config.connections.connect_timeout = connect_timeout;
-        }
-        config.connections.max_connections = self.max_connections;
-        config.max_in_flight = self.max_in_flight;
-        config.bandwidth = self.bandwidth;
-        config.connections.dns_mode = self.dns_mode;
-        config.connections.tcp_fast_open = self.tcp_fast_open;
-        config.connections.connection_policy = match self.connection_policy {
-            ConnectionPolicyName::KeepAlive => ConnectionPolicy::KeepAlive,
-            ConnectionPolicyName::AlwaysNew => ConnectionPolicy::AlwaysNew,
-            ConnectionPolicyName::NoReuse => ConnectionPolicy::NoReuse,
-            ConnectionPolicyName::Mixed => ConnectionPolicy::Mixed {
-                persistent_ratio: self.persistent_ratio.unwrap_or(PERSISTENT_RATIO),
-                connection_lifetime: self.conn_lifetime,
+impl ConnectionArgs {
+    pub fn build(self) -> ConnectionConfig {
+        ConnectionConfig {
+            max_connections: self.max_connections,
+            connection_policy: match self.connection_policy {
+                ConnectionPolicyName::KeepAlive => ConnectionPolicy::KeepAlive,
+                ConnectionPolicyName::AlwaysNew => ConnectionPolicy::AlwaysNew,
+                ConnectionPolicyName::NoReuse => ConnectionPolicy::NoReuse,
+                ConnectionPolicyName::Mixed => ConnectionPolicy::Mixed {
+                    persistent_ratio: self.persistent_ratio.unwrap_or(PERSISTENT_RATIO),
+                    connection_lifetime: self.conn_lifetime,
+                },
             },
-        };
+            tcp_fast_open: self.tcp_fast_open,
+        }
+    }
+}
+
+impl HttpClientArgs {
+    /// Files are read here, so that agents do not need them.
+    pub fn apply(self, http: &mut HttpProtocolConfig) -> Result<()> {
+        http.http_version = self.http_version;
+        if let Some(connect_timeout) = self.connect_timeout {
+            http.connect_timeout = connect_timeout;
+        }
+        http.bandwidth = self.bandwidth;
+        http.dns_mode = self.dns_mode;
 
         let is_set = self.target_ca.is_some()
             || self.target_cert.is_some()
@@ -170,9 +186,9 @@ impl TargetArgs {
             || self.target_insecure;
         if is_set {
             let mut tls = TlsClientConfig {
-                ca_cert: self.target_ca,
-                client_cert: self.target_cert,
-                client_key: self.target_key,
+                ca_cert: self.target_ca.map(Secret::from),
+                client_cert: self.target_cert.map(Secret::from),
+                client_key: self.target_key.map(Secret::from),
                 sni_override: self.target_sni,
                 verify_server: !self.target_insecure,
                 cipher_list: self.target_ciphers,
@@ -181,7 +197,7 @@ impl TargetArgs {
             tls.embed_files().map_err(|e| {
                 anyhow::anyhow!("invalid --target-ca, --target-cert or --target-key: {e}")
             })?;
-            config.tls_client = Some(tls);
+            http.tls_client = Some(tls);
         }
         Ok(())
     }
@@ -195,34 +211,36 @@ mod tests {
     #[derive(Parser)]
     struct Command {
         #[command(flatten)]
-        target: TargetArgs,
+        connections: ConnectionArgs,
+
+        #[command(flatten)]
+        client: HttpClientArgs,
     }
 
-    fn apply(args: &[&str]) -> Result<TestConfig> {
+    fn apply(args: &[&str]) -> Result<HttpProtocolConfig> {
         let args = [&["test"], args].concat();
-        let mut config = TestConfig::default();
-        Command::try_parse_from(args)?.target.apply(&mut config)?;
-        Ok(config)
+        let args = Command::try_parse_from(args)?;
+        let mut http = HttpProtocolConfig {
+            connections: args.connections.build(),
+            ..Default::default()
+        };
+        args.client.apply(&mut http)?;
+        Ok(http)
     }
 
     #[test]
     fn nothing_changes_without_arguments() {
-        let config = apply(&[]).unwrap();
-        let expected = TestConfig::default();
-        assert_eq!(format!("{config:?}"), format!("{expected:?}"));
+        assert_eq!(apply(&[]).unwrap(), HttpProtocolConfig::default());
     }
 
     #[test]
     fn connection_arguments() {
         let args = ["--connect-timeout", "250ms", "--max-connections", "7"];
-        let connections = apply(&args).unwrap().connections;
-        assert_eq!(connections.connect_timeout, Duration::from_millis(250));
-        assert_eq!(connections.max_connections, Some(7));
+        let http = apply(&args).unwrap();
+        assert_eq!(http.connect_timeout, Duration::from_millis(250));
+        assert_eq!(http.connections.max_connections, Some(7));
         let config = apply(&["--dns-mode", "prefer-v6"]).unwrap();
-        assert!(matches!(
-            config.connections.dns_mode,
-            Some(DnsMode::PreferV6)
-        ));
+        assert!(matches!(config.dns_mode, Some(DnsMode::PreferV6)));
         assert!(!config.connections.tcp_fast_open);
         let config = apply(&["--tcp-fast-open"]).unwrap();
         assert!(config.connections.tcp_fast_open);
@@ -267,11 +285,24 @@ mod tests {
         let args = ["--target-ca", &ca, "--target-cert", &cert];
         let args = [&args[..], &["--target-key", &key, "--target-sni", "a.b"]].concat();
         let tls = apply(&args).unwrap().tls_client.unwrap();
-        assert_eq!(tls.ca_cert.as_deref(), Some("-----BEGIN CA-----"));
-        assert_eq!(tls.client_cert.as_deref(), Some("-----BEGIN CERT-----"));
-        assert_eq!(tls.client_key.as_deref(), Some("-----BEGIN KEY-----"));
+        assert_eq!(
+            tls.ca_cert.as_ref().map(Secret::reveal),
+            Some("-----BEGIN CA-----")
+        );
+        assert_eq!(
+            tls.client_cert.as_ref().map(Secret::reveal),
+            Some("-----BEGIN CERT-----")
+        );
+        assert_eq!(
+            tls.client_key.as_ref().map(Secret::reveal),
+            Some("-----BEGIN KEY-----")
+        );
         assert_eq!(tls.sni_override.as_deref(), Some("a.b"));
         assert!(tls.verify_server);
+        // What is not a path stays as it is.
+        let mut again = tls.clone();
+        again.embed_files().unwrap();
+        assert_eq!(again, tls);
 
         let tls = apply(&["--target-insecure"]).unwrap().tls_client.unwrap();
         assert!(!tls.verify_server);

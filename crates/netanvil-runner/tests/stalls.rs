@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use netanvil_core::TestResult;
 use netanvil_runner::{run, Hooks};
 use netanvil_types::{
-    ConnectionConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
-    TcpProtocolConfig, TestConfig, UdpProtocolConfig,
+    InFlightCap, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig, TcpProtocolConfig,
+    TestConfig, UdpProtocolConfig,
 };
 
 const RPS: f64 = 300.0;
@@ -104,20 +104,20 @@ fn test_server(
     // One at a time, as they need the CPU at certain times.
     static RUNNING: Mutex<()> = Mutex::new(());
     let _alone = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    let (scheme, options, reply): (_, _, &[u8]) = match protocol {
+    let (scheme, mut options, reply): (_, _, &[u8]) = match protocol {
         Protocol::Tcp => {
             let options = TcpProtocolConfig {
                 payload: b"ping".to_vec(),
                 ..Default::default()
             };
-            ("tcp", Some(ProtocolConfig::Tcp(options)), b"pong")
+            ("tcp", ProtocolConfig::Tcp(options), b"pong")
         }
         Protocol::Redis => {
             let options = RedisProtocolConfig {
                 command: "PING".into(),
                 ..Default::default()
             };
-            ("redis", Some(ProtocolConfig::Redis(options)), b"+PONG\r\n")
+            ("redis", ProtocolConfig::Redis(options), b"+PONG\r\n")
         }
         Protocol::Udp => {
             let options = UdpProtocolConfig {
@@ -125,14 +125,18 @@ fn test_server(
                 max_sockets: Some(10),
                 ..Default::default()
             };
-            ("udp", Some(ProtocolConfig::Udp(options)), b"")
+            ("udp", ProtocolConfig::Udp(options), b"")
         }
         _ => (
             "http",
-            None,
+            ProtocolConfig::default(),
             b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
         ),
     };
+    // Those of UDP are its sockets.
+    if let Some(connections) = options.connections_mut() {
+        connections.max_connections = Some(10);
+    }
     let config = TestConfig {
         targets: vec![format!("{scheme}://{}", server(reply))],
         duration: Duration::from_secs(secs),
@@ -140,11 +144,6 @@ fn test_server(
         cores: 1,
         timeout: Some(timeout),
         max_in_flight: InFlightCap::Unlimited,
-        connections: ConnectionConfig {
-            // Those of UDP are its sockets.
-            max_connections: (protocol != Protocol::Udp).then_some(10),
-            ..Default::default()
-        },
         protocol: options,
         ..Default::default()
     };

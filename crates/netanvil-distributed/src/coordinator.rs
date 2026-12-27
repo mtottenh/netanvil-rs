@@ -450,6 +450,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             trace_file.start();
             Ok(controller)
         };
+        let http = config.protocol.http();
+        let response_signals = http.map(|http| http.response_signal_headers.clone());
         Self {
             client: Rc::new(client),
             addrs,
@@ -469,7 +471,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             limits: Limits::from_config(&config),
             incomplete_start: false,
             straggler_grace: STRAGGLER_GRACE,
-            windows: NodeWindows::new(config.response_signal_headers.clone()),
+            windows: NodeWindows::new(response_signals.unwrap_or_default()),
             latest_window: None,
             signal_source: None,
             pushed_signals: Default::default(),
@@ -986,7 +988,43 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// together: the rate, limits that apply to the whole test and signals from
     /// outside.
     fn config_for_agents(&self) -> TestConfig {
+        // Without `..`, so that a new field needs a decision.
+        let TestConfig {
+            targets,
+            duration,
+            scheduler,
+            cores,
+            timeout,
+            max_in_flight,
+            warmup,
+            drain_timeout,
+            spin,
+            plugin,
+            protocol,
+            event_log,
+            rate: _,
+            control_interval: _,
+            max_requests: _,
+            max_errors: _,
+            max_refused: _,
+            max_bytes: _,
+            external_metrics: _,
+            control_trace: _,
+            criteria: _,
+        } = self.config.clone();
         TestConfig {
+            targets,
+            duration,
+            scheduler,
+            cores,
+            timeout,
+            max_in_flight,
+            warmup,
+            drain_timeout,
+            spin,
+            plugin,
+            protocol,
+            event_log,
             // The rate comes with the start.
             rate: RateConfig::Static { rps: 0.0 },
             control_interval: REPORT_INTERVAL,
@@ -997,7 +1035,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             external_metrics: None,
             control_trace: None,
             criteria: Vec::new(),
-            ..self.config.clone()
         }
     }
 

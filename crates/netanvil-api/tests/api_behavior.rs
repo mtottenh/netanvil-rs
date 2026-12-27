@@ -16,6 +16,7 @@ use axum::body::Body;
 use axum::http::{header, Request};
 use netanvil_certs::testing;
 use netanvil_serve::{Audit, ClientTls, Kind, Local, Permission, Service};
+use netanvil_test_servers::json;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -184,7 +185,7 @@ fn http_test(
     config: TestConfig,
 ) -> GenericTestBuilder<HttpExecutor, impl Fn(Option<HealthCounters>) -> HttpExecutor + Send + Sync>
 {
-    let method = config.method.parse().unwrap();
+    let method = config.protocol.http().unwrap().method.parse().unwrap();
     let generators = netanvil_http::generator_factory(config.targets.clone(), method, None);
     let transformers = netanvil_http::transformer_factory(vec![]);
     GenericTestBuilder::new(
@@ -243,7 +244,7 @@ impl Api {
         let client = testing::client(kind, Kind::Server);
         let answer = self.local.request(client.config(), request).await;
         let answer = answer.unwrap();
-        let body = serde_json::from_slice(answer.body()).unwrap();
+        let body = json::read(answer.body()).unwrap();
         (answer.status().as_u16(), body)
     }
 }
@@ -325,7 +326,7 @@ fn get_metrics_returns_latency_data() {
         let (status, body) = http_get(api_addr, "/metrics");
         assert_eq!(status, 200);
 
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert!(json["window"]["request_rate_rps"].as_f64().is_some());
         assert!(json["total_requests"].as_u64().is_some());
         assert!(json["window"]["latency_p99_ms"].as_f64().is_some());
@@ -340,7 +341,7 @@ fn put_rate_changes_target_rps() {
         // Update rate
         let (status, body) = http_put(api_addr, "/rate", r#"{"rps": 200.0}"#);
         assert_eq!(status, 200);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert_eq!(json["ok"], true);
 
         // The coordinator takes up the change at its next control interval and
@@ -351,7 +352,7 @@ fn put_rate_changes_target_rps() {
         let mut outdated = std::collections::BTreeSet::new();
         loop {
             let (_, body) = http_get(api_addr, "/status");
-            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let json: serde_json::Value = json::read(&body).unwrap();
             let target_rps = json["target_rps"].as_f64().unwrap();
             if target_rps > 100.0 {
                 break;

@@ -330,7 +330,7 @@ impl Certs {
     /// Client settings that trust only this CA.
     pub fn client(&self) -> TlsClientConfig {
         TlsClientConfig {
-            ca_cert: Some(self.ca.clone()),
+            ca_cert: Some(self.ca.clone().into()),
             ..Default::default()
         }
     }

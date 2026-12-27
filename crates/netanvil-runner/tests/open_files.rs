@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::recording;
-use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, ConnectionPolicy, HttpProtocolConfig, ProtocolConfig, RateConfig, TestConfig,
+};
 
 fn open_files() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
@@ -28,10 +30,13 @@ fn closed_connections_do_not_pile_up_during_a_test() {
         rate: RateConfig::Static { rps: 200.0 },
         cores: 1,
         control_interval: Duration::from_secs(1),
-        connections: ConnectionConfig {
-            connection_policy: ConnectionPolicy::AlwaysNew,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            connections: ConnectionConfig {
+                connection_policy: ConnectionPolicy::AlwaysNew,
+                ..Default::default()
+            },
             ..Default::default()
-        },
+        }),
         ..Default::default()
     };
     let hooks = Hooks::new().on_progress(move |_| seen.set(open_files()));

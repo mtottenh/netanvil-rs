@@ -8,13 +8,14 @@ use netanvil_certs::testing;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_runner::Hooks;
 use netanvil_serve::{ClientTls, Kind};
+use netanvil_test_servers::json;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
     BoundsConfig, ConstraintConfig, DnsProtocolConfig, EventLogOutput, ExternalMetricRef,
-    GainsConfig, MetricRef, PluginConfig, PluginLimits, PluginType, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig, TestConfig,
-    UdpProtocolConfig,
+    GainsConfig, HttpProtocolConfig, MetricRef, PluginConfig, PluginLimits, PluginType,
+    ProtocolConfig, RateConfig, RedisProtocolConfig, SetpointConstraintConfig, TcpFraming,
+    TcpProtocolConfig, TestConfig, UdpProtocolConfig,
 };
 use serde_json::{json, Value};
 
@@ -55,7 +56,7 @@ impl Agent {
 
     fn get(&self, path: &str) -> Value {
         let reply = self.client.get(format!("{}{path}", self.url)).send();
-        reply.unwrap().json().unwrap()
+        json::read(reply.unwrap().text().unwrap()).unwrap()
     }
 
     /// The status and the error message, if any.
@@ -67,7 +68,7 @@ impl Agent {
             .send()
             .unwrap();
         let status = reply.status().as_u16();
-        let body: Value = reply.json().unwrap();
+        let body: Value = json::read(reply.text().unwrap()).unwrap();
         (status, body["error"].as_str().unwrap_or("").into())
     }
 
@@ -97,7 +98,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn config(scheme: &str, server: &Recording, protocol: Option<ProtocolConfig>) -> TestConfig {
+fn config(scheme: &str, server: &Recording, protocol: ProtocolConfig) -> TestConfig {
     TestConfig {
         targets: vec![format!("{scheme}://{}", server.addr)],
         duration: Duration::from_secs(1),
@@ -138,7 +139,7 @@ fn an_agent_sends_what_the_cli_sends() {
     type Case = (
         &'static str,
         fn() -> Recording,
-        Option<ProtocolConfig>,
+        ProtocolConfig,
         &'static str,
     );
     let rhai = |scheme: &str| {
@@ -158,13 +159,13 @@ fn an_agent_sends_what_the_cli_sends() {
         (
             "http",
             recording::http,
-            None,
+            ProtocolConfig::default(),
             "url = target, method = 'PUT'",
         ),
-        ("tcp", recording::tcp_echo, Some(tcp), "payload = 'lua'"),
-        ("udp", recording::udp_echo, Some(udp), "payload = 'lua'"),
-        ("dns", recording::dns, Some(dns), "query_name = 'lua'"),
-        ("redis", recording::redis, Some(redis), "command = 'LUA'"),
+        ("tcp", recording::tcp_echo, tcp, "payload = 'lua'"),
+        ("udp", recording::udp_echo, udp, "payload = 'lua'"),
+        ("dns", recording::dns, dns, "query_name = 'lua'"),
+        ("redis", recording::redis, redis, "command = 'LUA'"),
     ];
     for (scheme, start_server, protocol, request) in cases {
         let script = format!(
@@ -204,7 +205,7 @@ fn an_agent_applies_the_limit_on_tcp_responses() {
             max_response_bytes,
             ..Default::default()
         });
-        let config = config("tcp", &server, Some(tcp));
+        let config = config("tcp", &server, tcp);
         assert_eq!(agent.start_test(&config), (200, "".into()));
         let result = agent.finish();
         let errors = match is_ok {
@@ -220,11 +221,11 @@ fn an_agent_applies_the_limit_on_tcp_responses() {
 fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     let agent = Agent::start();
     let server = recording::http();
-    let good = config("http", &server, None);
-    let tcp = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+    let good = config("http", &server, ProtocolConfig::default());
+    let tcp = ProtocolConfig::Tcp(TcpProtocolConfig {
         payload: b"ping".to_vec(),
         ..Default::default()
-    }));
+    });
     for (bad, status, expected) in [
         (
             TestConfig {
@@ -306,7 +307,7 @@ fn the_operator_limits_what_plugins_may_use() {
         TestConfig {
             cores,
             plugin,
-            ..config("http", &target, None)
+            ..config("http", &target, ProtocolConfig::default())
         }
     };
     let more_time = PluginLimits {
@@ -357,7 +358,7 @@ fn the_submission_policy_applies_to_every_plugin_type() {
                 source: b"?".to_vec(),
                 limits: PluginLimits::default(),
             }),
-            ..config("http", &target, None)
+            ..config("http", &target, ProtocolConfig::default())
         };
         for (field, test) in [
             (
@@ -380,7 +381,10 @@ fn the_submission_policy_applies_to_every_plugin_type() {
             (
                 "tls_client.ca_cert",
                 TestConfig {
-                    tls_client: Some(serde_json::from_value(ca.clone()).unwrap()),
+                    protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                        tls_client: Some(serde_json::from_value(ca.clone()).unwrap()),
+                        ..Default::default()
+                    }),
                     ..base()
                 },
             ),
@@ -430,7 +434,7 @@ fn a_test_refused_for_its_plugin_leaves_no_files() {
             // Creates a file, and needs a rate that is controlled.
             control_trace: Some("trace".into()),
             rate: serde_json::from_value(adaptive.clone()).unwrap(),
-            ..config("http", &target, None)
+            ..config("http", &target, ProtocolConfig::default())
         }
     };
     let too_much = PluginLimits {
@@ -458,10 +462,10 @@ fn lost_datagrams_time_out_without_a_configured_timeout() {
         rate: RateConfig::Static { rps: 10.0 },
         duration: Duration::from_millis(500),
         cores: 1,
-        protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
+        protocol: ProtocolConfig::Udp(UdpProtocolConfig {
             payload: b"ping".to_vec(),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     };
     assert_eq!(agent.start_test(&test).0, 200);
@@ -479,7 +483,7 @@ fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
     );
     TestConfig {
         plugin: lua(&script),
-        ..config("http", server, None)
+        ..config("http", server, ProtocolConfig::default())
     }
 }
 
@@ -497,7 +501,7 @@ fn slow_to_load(server: &Recording, seconds: u64) -> TestConfig {
     plugin.limits.load_timeout = Duration::from_millis(30_000);
     TestConfig {
         plugin: Some(plugin),
-        ..config("http", server, None)
+        ..config("http", server, ProtocolConfig::default())
     }
 }
 
@@ -556,7 +560,7 @@ fn a_new_test_waits_for_the_threads_of_abandoned_ones() {
     let target = recording::http();
     let slow = slow_to_load(&target, 4);
     let next = recording::http();
-    let next = config("http", &next, None);
+    let next = config("http", &next, ProtocolConfig::default());
     let request = PrepareRequest {
         protocol_version: PROTOCOL_VERSION,
         release: RELEASE.into(),
@@ -624,7 +628,6 @@ fn new_targets_that_would_have_no_effect_are_refused() {
         udp.addr
     );
     let without = "function generate(ctx) return { payload = 'x' } end";
-    let datagrams = || Some(ProtocolConfig::Udp(Default::default()));
     let makes_urls = "makes the URLs itself and has no update_targets";
     for (scheme, server, plugin, expected) in [
         (
@@ -649,7 +652,10 @@ fn new_targets_that_would_have_no_effect_are_refused() {
         ),
         ("udp", &udp, lua(without), None),
     ] {
-        let protocol = datagrams().filter(|_| scheme == "udp");
+        let protocol = match scheme {
+            "udp" => ProtocolConfig::Udp(Default::default()),
+            _ => ProtocolConfig::default(),
+        };
         let test = TestConfig {
             duration: Duration::from_secs(300),
             plugin,
@@ -681,7 +687,7 @@ fn a_running_test_changes_its_rate_at_once() {
         duration: Duration::from_secs(300),
         control_interval: Duration::from_secs(60),
         rate: RateConfig::Static { rps: 2.0 },
-        ..config("http", &target, None)
+        ..config("http", &target, ProtocolConfig::default())
     };
     assert_eq!(agent.start_test(&test).0, 200);
     let fast = json!({ "rps": 200.0 });
@@ -734,7 +740,7 @@ fn a_plugin_sees_new_targets_the_way_the_user_wrote_them() {
         targets: vec![named(&first)],
         duration: Duration::from_secs(300),
         plugin: lua(script),
-        ..config("udp", &first, Some(ProtocolConfig::Udp(Default::default())))
+        ..config("udp", &first, ProtocolConfig::Udp(Default::default()))
     };
     assert_eq!(agent.start_test(&test).0, 200);
     wait_until("the first target is used", || !first.requests().is_empty());
@@ -748,16 +754,15 @@ fn a_plugin_sees_new_targets_the_way_the_user_wrote_them() {
     assert_eq!(second.distinct(), [named(&second)]);
 }
 
-#[test]
-fn pushed_signals_reach_the_rate_controller() {
-    let agent = Agent::start();
-    let server = recording::http();
+/// A test whose rate goes by a signal that somebody has to send, and that is missed after
+/// so many ticks of 3 seconds.
+fn by_load(server: &Recording, stale_after_ticks: u32) -> TestConfig {
     let load = SetpointConstraintConfig {
         id: "load".into(),
         metric: MetricRef::External(ExternalMetricRef {
             name: "load".into(),
             direction: Default::default(),
-            stale_after_ticks: 3,
+            stale_after_ticks,
             on_missing: Default::default(),
         }),
         smoother: None,
@@ -768,7 +773,7 @@ fn pushed_signals_reach_the_rate_controller() {
             kd_s: 0.1,
         },
     };
-    let test = TestConfig {
+    TestConfig {
         duration: Duration::from_secs(300),
         rate: RateConfig::Adaptive {
             bounds: BoundsConfig {
@@ -787,8 +792,15 @@ fn pushed_signals_reach_the_rate_controller() {
             }),
             rate_change_limits: None,
         },
-        ..config("http", &server, None)
-    };
+        ..config("http", server, ProtocolConfig::default())
+    }
+}
+
+#[test]
+fn pushed_signals_reach_the_rate_controller() {
+    let agent = Agent::start();
+    let server = recording::http();
+    let test = by_load(&server, 3);
     assert_eq!(agent.start_test(&test).0, 200);
     // The load is far above its setpoint, so the rate has to come down.
     let overload = json!({"name": "load", "value": 1000.0});
@@ -798,7 +810,25 @@ fn pushed_signals_reach_the_rate_controller() {
         rps > 0.0 && rps < 50.0
     });
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
-    agent.finish();
+    let result = agent.finish();
+    assert!(result["notes"].is_null(), "{result}");
+}
+
+/// Where there is no verdict that could say so.
+#[test]
+fn the_result_says_that_a_signal_was_missing() {
+    let agent = Agent::start();
+    let server = recording::http();
+    let test = TestConfig {
+        duration: Duration::from_secs(6),
+        ..by_load(&server, 1)
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    let result = agent.finish();
+    let notes = result["notes"].as_array().expect("there are notes");
+    assert_eq!(notes.len(), 1, "{result}");
+    let note = notes[0].as_str().unwrap();
+    assert!(note.contains("'load' was never received"), "{note}");
 }
 
 /// An option that only the CLI used to act on.
@@ -814,7 +844,7 @@ fn the_event_log_is_written_by_an_agent() {
             output_dir: "events".into(),
             sample_rate: 1.0,
         }),
-        ..config("http", &server, None)
+        ..config("http", &server, ProtocolConfig::default())
     };
     // A test that does not start leaves nothing that is in the way.
     let broken = TestConfig {

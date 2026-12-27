@@ -82,7 +82,8 @@ impl FakeTest {
     pub fn start(config: TestConfig, shown: SharedState, side: TestSide) -> Self {
         shown.set_test(&config);
         shown.set_target_changes(TargetChanges::Taken);
-        let headers = Arc::new(Mutex::new(config.headers.clone()));
+        let http = config.protocol.http().expect("a test over HTTP");
+        let headers = Arc::new(Mutex::new(http.headers.clone()));
         let played = tokio::spawn(play(config, shown, side, headers.clone()));
         Self { headers, played }
     }

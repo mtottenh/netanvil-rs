@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::run_test;
 use netanvil_http::HttpExecutor;
-use netanvil_types::{RateConfig, TestConfig};
+use netanvil_types::{HttpProtocolConfig, ProtocolConfig, RateConfig, TestConfig};
 
 // ---------------------------------------------------------------------------
 // Test server
@@ -188,13 +188,16 @@ fn custom_headers_reach_the_server() {
         targets: vec![format!("http://{}/echo-meta", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 50.0 },
-        headers: vec![
-            ("X-Test-Id".into(), "netanvil-123".into()),
-            ("Authorization".into(), "Bearer secret-token".into()),
-        ],
         cores: 1,
         timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            headers: vec![
+                ("X-Test-Id".into(), "netanvil-123".into()),
+                ("Authorization".into(), "Bearer secret-token".into()),
+            ],
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -234,12 +237,15 @@ fn http_method_is_configurable() {
 
     let config = TestConfig {
         targets: vec![format!("http://{}/echo-meta", server.addr)],
-        method: "POST".into(),
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
         timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            method: "POST".into(),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 

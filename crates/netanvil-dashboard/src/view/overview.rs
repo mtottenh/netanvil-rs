@@ -507,8 +507,8 @@ impl Page<'_> {
         let place = &self.app.place;
         let series = self.series(area.width, |moment| {
             let f = moment.figures(place)?;
-            let failed = Kind::ALL.map(|kind| f.failed(kind).map(|failed| failed.per_sec));
-            let sum = failed.into_iter().sum::<Option<f64>>()?;
+            let failed = Kind::ALL.iter().map(|kind| Some(f.failed(*kind)?.per_sec));
+            let sum = failed.sum::<Option<f64>>()?;
             Some(Bar::new(sum, sum))
         });
         let chart = Chart::new(series, self.look.bad());

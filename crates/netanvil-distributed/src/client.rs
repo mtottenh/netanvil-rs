@@ -774,8 +774,8 @@ mod tests {
     use netanvil_proto::Possible;
     use netanvil_serve::Kind;
     use netanvil_types::{
-        header_value_bytes, FailureKind, FirstErrors, HeaderValues, SignalValues, TestConfig,
-        MAX_HEADERS, MAX_HEADER_VALUE_BYTES,
+        header_value_bytes, FailureKind, FirstErrors, HeaderValues, HttpProtocolConfig,
+        ProtocolConfig, SignalValues, TestConfig, MAX_HEADERS, MAX_HEADER_VALUE_BYTES,
     };
     use serde_json::json;
 
@@ -785,10 +785,13 @@ mod tests {
     fn the_largest_report_of_an_agent_can_be_read() {
         let name = |i: usize| format!("{i:0>256}");
         let config = TestConfig {
-            tracked_response_headers: (0..MAX_HEADERS).map(name).collect(),
-            response_signal_headers: (0..MAX_HEADERS)
-                .map(|i| serde_json::from_value(json!({ "header": name(i) })).unwrap())
-                .collect(),
+            protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                tracked_response_headers: (0..MAX_HEADERS).map(name).collect(),
+                response_signal_headers: (0..MAX_HEADERS)
+                    .map(|i| serde_json::from_value(json!({ "header": name(i) })).unwrap())
+                    .collect(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         // The shorter they are, the more there can be.
@@ -833,8 +836,8 @@ mod tests {
             in_flight_limit: Some(1 << 50),
             failed: Some(
                 watch::Kind::ALL
-                    .into_iter()
-                    .map(|kind| (kind, failed))
+                    .iter()
+                    .map(|kind| (*kind, failed))
                     .collect(),
             ),
         };
@@ -874,7 +877,7 @@ mod tests {
         // Twice as many as an agent sends at a time.
         let lines = 128 * 1024 / line.bytes();
         let mut errors = FirstErrors::default();
-        for kind in FailureKind::OF_ERRORS {
+        for kind in FailureKind::of_errors() {
             errors.add(kind, part, &"\u{1f600}".repeat(200));
         }
         let signals = (0..MAX_HEADERS).map(|i| (name(i), SignalValues::new(part, part)));

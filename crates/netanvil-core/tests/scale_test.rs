@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use common::run_test;
 use netanvil_http::{HttpConfig, HttpExecutor};
-use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, HttpProtocolConfig, ProtocolConfig, RateConfig, TestConfig,
+};
 
 fn start_fast_server() -> (SocketAddr, Arc<AtomicU64>) {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -76,17 +78,20 @@ fn run_at_rate(addr: SocketAddr, target_rps: f64, duration_secs: u64, cores: usi
         rate: RateConfig::Static { rps: target_rps },
         cores,
         timeout: Some(Duration::from_secs(10)),
-        connections: ConnectionConfig {
-            max_connections: Some(500),
-            ..Default::default()
-        },
         control_interval: Duration::from_secs(1),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            connections: ConnectionConfig {
+                max_connections: Some(500),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
     let http = HttpConfig {
         request_timeout: config.request_timeout(),
-        max_connections: config.connections.max_connections.unwrap_or(0),
+        max_connections: config.max_connections(),
         ..Default::default()
     };
     let result = run_test(config, move |_| HttpExecutor::with_config(http.clone())).unwrap();

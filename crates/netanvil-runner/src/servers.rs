@@ -44,7 +44,7 @@ impl Destinations {
         if config.plugin.is_some() {
             return None;
         }
-        let protocol = config.protocol_kind();
+        let protocol = config.protocol.kind();
         let mut targets = BTreeMap::new();
         for target in &config.targets {
             // The generators take turns.
@@ -54,7 +54,10 @@ impl Destinations {
         Some(Self {
             targets,
             protocol,
-            dns_mode: config.connections.dns_mode.clone(),
+            dns_mode: config
+                .protocol
+                .http()
+                .and_then(|http| http.dns_mode.clone()),
         })
     }
 
@@ -180,7 +183,7 @@ fn within<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::{ConnectionConfig, PluginConfig, PluginType, ProtocolConfig};
+    use netanvil_types::{PluginConfig, PluginType, ProtocolConfig};
 
     fn config(targets: &[&str]) -> TestConfig {
         TestConfig {
@@ -229,11 +232,11 @@ mod tests {
         let name = "192.0.2.1:80 and another target with this address";
         assert_eq!(servers(&config), [server(name, "192.0.2.1:80", 1.0)]);
         // It has no address of the other kind.
-        config.connections.dns_mode = Some(DnsMode::V6);
+        config.protocol.http_mut().unwrap().dns_mode = Some(DnsMode::V6);
         assert_eq!(servers(&config), []);
         config.targets = vec!["http://[2001:db8::1]/".into()];
         assert_eq!(servers(&config).len(), 1);
-        config.connections.dns_mode = Some(DnsMode::V4);
+        config.protocol.http_mut().unwrap().dns_mode = Some(DnsMode::V4);
         assert_eq!(servers(&config), []);
     }
 
@@ -257,8 +260,7 @@ mod tests {
     #[test]
     fn other_protocols_have_targets_without_a_url() {
         let tcp = |targets: &[&str]| TestConfig {
-            protocol: Some(ProtocolConfig::Tcp(Default::default())),
-            connections: ConnectionConfig::default(),
+            protocol: ProtocolConfig::Tcp(Default::default()),
             ..config(targets)
         };
         assert_eq!(

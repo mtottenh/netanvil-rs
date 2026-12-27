@@ -172,9 +172,9 @@ fn unwanted(path: &Path) -> Vec<String> {
 /// Without them, this leader goes by the time of its tests until the next one.
 fn uses(path: &Path) -> BTreeMap<String, String> {
     let read = match fs::read(path) {
-        Ok(json) => serde_json::from_slice(&json).map_err(|e| e.to_string()),
+        Ok(json) => serde_json::from_slice(&json).map_err(without_values),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e),
     };
     read.unwrap_or_else(|e| {
         tracing::warn!(
@@ -576,7 +576,8 @@ impl Files {
             result: Option<Value>,
         }
         let read = fs::File::open(self.path(id)).and_then(|file| {
-            let only: OnlyResult = serde_json::from_reader(BufReader::new(file))?;
+            let only: OnlyResult =
+                serde_json::from_reader(BufReader::new(file)).map_err(without_values)?;
             let result = only.result.map(|result| read_result(result, &only.info));
             result.transpose()
         });
@@ -680,23 +681,30 @@ fn restrict(path: &Path, allowed: u32) {
     }
 }
 
+/// What is in the file of a test, whose configuration is a `C`.
+#[derive(Deserialize)]
+struct OnDisk<C> {
+    info: TestInfo,
+    config: Option<C>,
+    /// Releases up to 0.1.36 called it that, and had another format.
+    spec: Option<Value>,
+    result: Option<Value>,
+    #[serde(default)]
+    number: u64,
+    ended: Option<u64>,
+}
+
 fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
-    // Releases up to 0.1.36 called it `spec`, and had another format.
-    #[derive(Deserialize)]
-    struct OnDisk {
-        info: TestInfo,
-        config: Option<TestConfig>,
-        spec: Option<serde_json::Value>,
-        result: Option<Value>,
-        #[serde(default)]
-        number: u64,
-        ended: Option<u64>,
-    }
-    let read: OnDisk = serde_json::from_slice(&fs::read(path)?)?;
+    let text = fs::read(path)?;
+    let read: OnDisk<TestConfig> = match serde_json::from_slice(&text) {
+        Ok(read) => read,
+        Err(_) => read_between_releases(&text)?,
+    };
+    drop(text);
     let config = match (read.spec, read.config) {
-        // Without the reason, which could repeat a password.
-        (Some(old), _) => old_format::read_test(&old)
-            .map_err(|_| std::io::Error::other("`spec` is not a test of an older release"))?,
+        (Some(old), _) => {
+            old_format::read_test(&old).map_err(|_| unusable(&old, old_format::read_test))?
+        }
         (None, Some(config)) => config,
         (None, None) => return Err(std::io::Error::other("there is no `config`")),
     };
@@ -717,21 +725,61 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
     Ok(entry)
 }
 
+/// The name of the configuration is that of today, but its format that of a version between
+/// two releases.
+fn read_between_releases(text: &[u8]) -> std::io::Result<OnDisk<TestConfig>> {
+    let read: OnDisk<Value> = serde_json::from_slice(text).map_err(without_values)?;
+    let settings = read.config.unwrap_or_default();
+    let config = old_format::read_between_releases(&settings)
+        .map_err(|_| unusable(&settings, read_config))?;
+    Ok(OnDisk {
+        info: read.info,
+        config: Some(config),
+        spec: read.spec,
+        result: read.result,
+        number: read.number,
+        ended: read.ended,
+    })
+}
+
+/// A single setting under the name of today, in any format. By itself, one of a version
+/// between two releases can look like one of a release.
+fn read_config(config: &Value) -> netanvil_types::Result<TestConfig> {
+    TestConfig::deserialize(config).or_else(|_| old_format::read_test(config))
+}
+
+/// Why the settings of a test cannot be read, if `read` can say so of a single one. The value
+/// is not in it, which could be a password.
+fn unusable(
+    settings: &Value,
+    read: fn(&Value) -> netanvil_types::Result<TestConfig>,
+) -> std::io::Error {
+    let what = match old_format::unreadable_field(settings, read) {
+        Some(field) => format!("the `{field}`"),
+        None => "the settings".into(),
+    };
+    std::io::Error::other(format!("this release cannot use {what} of this test"))
+}
+
+/// Why a file cannot be read, without the values in it that serde repeats.
+fn without_values(error: serde_json::Error) -> std::io::Error {
+    let why = error.to_string();
+    if !error.is_data() || why.starts_with("missing field") {
+        return error.into();
+    }
+    std::io::Error::other(match error.line() {
+        // It was not read from the text.
+        0 => "this release cannot use one of the values".into(),
+        line => format!("this release cannot use the value in line {line}"),
+    })
+}
+
 /// What is known of a test whose settings this release cannot read. Older ones accepted
 /// more, for example any text as the mode of TCP. Its result stays there, but if it has not
 /// run, then it cannot do so any more. The file is left alone. `None` if anything else in it
 /// cannot be read either.
 fn without_settings(path: &Path) -> Option<Known> {
-    #[derive(Deserialize)]
-    struct OnDisk {
-        info: TestInfo,
-        spec: Option<Value>,
-        result: Option<Value>,
-        #[serde(default)]
-        number: u64,
-        ended: Option<u64>,
-    }
-    let read: OnDisk = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let read: OnDisk<Value> = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let mut info = read.info;
     let result = read.result.map(|result| read_result(result, &info));
     let is_its_name = path.file_stem().is_some_and(|name| name == &*info.id.0);
@@ -739,23 +787,24 @@ fn without_settings(path: &Path) -> Option<Known> {
         return None;
     }
     info.error = info.error.map(shortened);
-    let spec = read.spec.unwrap_or_default();
-    if info.plugin_sha256.is_none() && !spec["plugin"].is_null() {
+    let read_one: fn(&Value) -> _ = match read.spec {
+        Some(_) => old_format::read_test,
+        None => read_config,
+    };
+    let settings = read.spec.or(read.config).unwrap_or_default();
+    if info.plugin_sha256.is_none() && !settings["plugin"].is_null() {
         // Whoever may not see the plugin may not see its errors.
         info.plugin_sha256 = Some("unknown".into());
     }
     if !info.status.is_final() {
-        let what = match old_format::unreadable_field(&spec) {
-            Some(field) => format!("the `{field}`"),
-            None => "the settings".into(),
-        };
         info.status = TestStatus::Failed;
         // The last time that anything was known of it, which is the same after each start.
         let stored = fs::metadata(path).and_then(|file| file.modified());
         info.completed_at = Some(stored.map_or(info.created_at.clone(), timestamp));
         info.error = Some(format!(
-            "this release cannot use {what} of this test, which another release has stored: \
-             submit it again with settings that this one accepts"
+            "{}, which another release has stored: submit it again with settings that this \
+             one accepts",
+            unusable(&settings, read_one)
         ));
     }
     Some(Known {
@@ -786,13 +835,13 @@ fn read_format(result: Value, test: &TestInfo) -> std::io::Result<ResultDocument
             let was_cancelled = test.status == TestStatus::Cancelled;
             return Ok(ResultDocument {
                 error: error.or_else(|| was_cancelled.then(|| CANCELLED.into())),
-                ..format1::read(result)?
+                ..format1::read(result).map_err(without_values)?
             });
         }
         Some(version) => version.as_u64(),
     };
     match version {
-        Some(KNOWN) => Ok(serde_json::from_value(result)?),
+        Some(KNOWN) => serde_json::from_value(result).map_err(without_values),
         Some(version) if version > KNOWN => Err(std::io::Error::other(format!(
             "its result has format {version}, but this release only knows formats up to \
              {KNOWN}; use the release that has written it, or a newer one"
@@ -1814,6 +1863,28 @@ pub(crate) mod tests {
         assert!(with_secret > 0);
     }
 
+    /// As the code before the options of HTTP were in its section has written them.
+    #[test]
+    fn tests_of_versions_between_releases_are_read() {
+        let written = include_str!("../../netanvil-types/tests/old/69ae842.json");
+        let written: serde_json::Value = serde_json::from_str(written).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t-1.json");
+        let mut stored = serde_json::to_value(entry(1, TestStatus::Completed)).unwrap();
+        for (name, old) in written.as_object().unwrap() {
+            stored["config"] = old.clone();
+            fs::write(&path, stored.to_string()).unwrap();
+            let read = ResultStore::open(dir.path(), 9)
+                .unwrap()
+                .load_entry(&TestId("t-1".into()));
+            let config = old_format::read_test(old).unwrap();
+            let [read, config] =
+                [read.unwrap().config, config].map(|c| serde_json::to_value(c).unwrap());
+            assert_eq!(read, config, "{name}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), stored.to_string());
+        }
+    }
+
     /// The log is no place for the values of a test.
     #[test]
     fn the_name_of_the_field_decides_the_format() {
@@ -1911,6 +1982,157 @@ pub(crate) mod tests {
         assert_eq!(ids(&store), ["t-9"]);
     }
 
+    /// The settings of versions between two releases, and those of today.
+    #[test]
+    fn settings_under_the_name_of_today_can_be_unreadable_as_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let few = serde_json::json!({
+            "targets": ["http://a/"], "duration": "5s", "rate": {"type": "Static", "rps": 1.0},
+        });
+        let plugin = serde_json::json!({"plugin_type": "Lua", "source": "LQ=="});
+        let cases = [
+            (
+                serde_json::json!({"max_errors": 5, "check_md5": "c2VjcmV0"}),
+                "check_md5",
+            ),
+            (
+                serde_json::json!({"max_errors": 5, "connections": {"max_connections": 1},
+                    "warmup": "c2VjcmV0"}),
+                "warmup",
+            ),
+            (
+                serde_json::json!({"protocol": {"type": "Http", "http_version": "c2VjcmV0"}}),
+                "protocol",
+            ),
+            (serde_json::json!({"spin": "c2VjcmV0"}), "spin"),
+            (
+                serde_json::json!({"http_version": "c2VjcmV0"}),
+                "http_version",
+            ),
+            (serde_json::json!({"scheduler": "c2VjcmV0"}), "scheduler"),
+            (serde_json::json!({"headers": "c2VjcmV0"}), "headers"),
+            (
+                serde_json::json!({"protocol": {
+                    "type": "Tcp", "mode": "c2VjcmV0", "payload_hex": "", "framing": "raw",
+                    "request_size": {"type": "Fixed", "params": 0},
+                    "response_size": {"type": "Fixed", "params": 0},
+                }}),
+                "protocol",
+            ),
+            (
+                serde_json::json!({"protocol": {
+                    "type": "Redis", "command": "PING", "args": [], "db": "c2VjcmV0",
+                }}),
+                "protocol",
+            ),
+        ];
+        // All that these versions have written, and only what each format needs.
+        let first: Value = serde_json::from_str(FORMAT_1).unwrap();
+        let cases = cases.iter().flat_map(|(own, field)| {
+            [&first["config"], &few].map(|others| {
+                let mut config = others.clone();
+                let fields = config.as_object_mut().unwrap();
+                fields.insert("plugin".into(), plugin.clone());
+                fields.extend(own.as_object().unwrap().clone());
+                (config, field)
+            })
+        });
+        for (number, (config, field)) in cases.enumerate() {
+            let id = format!("t-{number}");
+            let info = serde_json::json!({
+                "id": id, "status": "queued", "created_at": "2026-01-01T00:00:00Z",
+                "config_summary": "",
+            });
+            let test = serde_json::json!({"info": info, "config": config});
+            stored(dir.path(), &id, &test);
+            let store = ResultStore::open(dir.path(), 9).unwrap();
+            let test = store.info(&TestId(id)).expect(field);
+            assert_eq!(test.status, TestStatus::Failed, "{field}");
+            assert_eq!(test.plugin_sha256.as_deref(), Some("unknown"), "{field}");
+            let error = test.error.as_ref().unwrap();
+            assert!(
+                error.contains(&format!("the `{field}` of this test")),
+                "{error}"
+            );
+            assert!(!error.contains("c2VjcmV0"), "{error}");
+        }
+    }
+
+    /// A file can contain credentials, and others can read the log.
+    #[test]
+    fn the_log_has_no_values_of_what_cannot_be_read() {
+        let first: Value = serde_json::from_str(FORMAT_1).unwrap();
+        let mut today = serde_json::to_value(entry(1, TestStatus::Completed)).unwrap();
+        today["result"] = serde_json::json!({"format_version": FORMAT_VERSION, "notes": []});
+        let mut released = today.clone();
+        released["spec"] = serde_json::json!({
+            "targets": ["http://a"], "duration": "5s", "rate": {"type": "Static", "rps": 1.0},
+        });
+        let secret = |place: &str, test: &Value| {
+            let mut test = test.clone();
+            *test.pointer_mut(place).expect(place) = "c2VjcmV0".into();
+            test
+        };
+        // What each of them says, and whether that is also said about its result.
+        let cases = [
+            (
+                secret("/config/http_version", &first),
+                "the `http_version` of",
+                false,
+            ),
+            (
+                secret("/config/duration", &today),
+                "the `duration` of",
+                false,
+            ),
+            (
+                secret("/spec/duration", &released),
+                "the `duration` of",
+                false,
+            ),
+            (secret("/info/status", &first), "the value in line 1", true),
+            (
+                secret("/result/total_errors", &first),
+                "one of the values",
+                true,
+            ),
+            (secret("/result/notes", &today), "one of the values", true),
+        ];
+        for (test, expected, about_its_result) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            stored(dir.path(), "t-1", &test);
+            fs::write(
+                dir.path().join(USES),
+                r#"{"a": ["c2VjcmV0"], "b": "c2VjcmV0"}"#,
+            )
+            .unwrap();
+            let log = dir.path().join("log");
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(fs::File::create(&log).unwrap())
+                .finish();
+            // With only one, tracing would ignore for good what another test has said first.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+            tracing::subscriber::with_default(subscriber, || {
+                let store = ResultStore::open(dir.path(), 9).unwrap();
+                let id = TestId("t-1".into());
+                assert!(store.files().read(&id).is_none(), "{expected}");
+                store.files().read_result(&id);
+            });
+            let log = fs::read_to_string(log).unwrap();
+            assert!(!log.contains("c2VjcmV0"), "{log}");
+            let expected = format!("cannot use {expected}");
+            let about_it = log.lines().filter(|line| line.contains("t-1"));
+            let said = about_it.filter(|line| line.contains(&expected)).count();
+            let uses = log.matches(USES).count();
+            assert_eq!(
+                (said, uses),
+                (2 + usize::from(about_its_result), 1),
+                "{log}"
+            );
+        }
+    }
+
     /// Those of development versions had the units of today, but not the names.
     #[test]
     fn manual_gains_of_a_stored_test_are_kept() {
@@ -1939,6 +2161,6 @@ pub(crate) mod tests {
         stored.as_object_mut().unwrap().remove("spec");
         fs::write(&path, stored.to_string()).unwrap();
         let error = read_entry(&path).unwrap_err().to_string();
-        assert!(error.contains("unknown field `k"), "{error}");
+        assert!(error.contains("the settings of this test"), "{error}");
     }
 }

@@ -1283,7 +1283,7 @@ fn very_large_numbers_do_not_break_the_columns() {
                 per_sec: 1.9e14,
                 total: u64::MAX,
             };
-            figures.failed = Some(Kind::ALL.map(|kind| (kind, failed)).into_iter().collect());
+            figures.failed = Some(Kind::ALL.iter().map(|kind| (*kind, failed)).collect());
         };
         huge(&mut now.figures);
         now.held = Some(9.99e14);

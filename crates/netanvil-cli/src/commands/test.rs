@@ -204,7 +204,8 @@ fn describe(config: &TestConfig) {
         }
     };
 
-    let bw_desc = match config.bandwidth {
+    let http = config.protocol.http();
+    let bw_desc = match http.and_then(|http| http.bandwidth) {
         Some(bps) => format!(", bandwidth: {}", format_bandwidth(bps)),
         None => String::new(),
     };
@@ -218,11 +219,8 @@ fn describe(config: &TestConfig) {
         },
     ));
 
-    if let Some(protocol) = &config.protocol {
-        note(format_args!(
-            "  protocol: {}\n",
-            describe_protocol(protocol)
-        ));
+    if let Some(protocol) = describe_protocol(&config.protocol) {
+        note(format_args!("  protocol: {protocol}\n"));
     }
     if let Some(log) = &config.event_log {
         note(format_args!(
@@ -236,8 +234,10 @@ fn describe(config: &TestConfig) {
     }
 }
 
-fn describe_protocol(protocol: &ProtocolConfig) -> String {
-    match protocol {
+/// `None` for HTTP, which needs no mention.
+fn describe_protocol(protocol: &ProtocolConfig) -> Option<String> {
+    Some(match protocol {
+        ProtocolConfig::Http(_) => return None,
         ProtocolConfig::Tcp(tcp) => format!(
             "TCP, mode: {}, payload: {} bytes, request_size: {:?}, response_size: {:?}",
             tcp.mode,
@@ -257,5 +257,5 @@ fn describe_protocol(protocol: &ProtocolConfig) -> String {
             dns.domains.len()
         ),
         ProtocolConfig::Redis(redis) => format!("Redis, command: {}", redis.command),
-    }
+    })
 }

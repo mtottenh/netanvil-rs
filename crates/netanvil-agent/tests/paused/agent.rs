@@ -21,6 +21,7 @@ use netanvil_agent::testing::{FakeRunner, Script};
 use netanvil_agent::AgentServer;
 use netanvil_clock::sim::Following;
 use netanvil_serve::{ClientTls, Local};
+use netanvil_test_servers::json;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::runtime::Runtime;
@@ -225,7 +226,7 @@ impl PausedAgent {
         let content = Some(("application/json", body));
         let (status, body, took) = self.request(client, method, path, content);
         assert_eq!(took, Duration::ZERO, "{method} {path}");
-        (status, serde_json::from_slice(&body).unwrap())
+        (status, json::read(&body).unwrap())
     }
 
     /// The answer in JSON to a request without a body, which the agent does not
@@ -233,6 +234,6 @@ impl PausedAgent {
     pub fn get(&self, client: &dyn ClientTls, path: &str) -> (u16, Value) {
         let (status, body, took) = self.request(client, "GET", path, None);
         assert_eq!(took, Duration::ZERO, "GET {path}");
-        (status, serde_json::from_slice(&body).unwrap())
+        (status, json::read(&body).unwrap())
     }
 }

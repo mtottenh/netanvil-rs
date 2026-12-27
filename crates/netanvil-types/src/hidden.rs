@@ -56,41 +56,17 @@ const TEST: Rule = Rule::Parts({
     ]);
     &[
         ("targets", UntilQuery),
-        ("method", Open),
         ("duration", Open),
         ("rate", RATE),
         ("scheduler", Parts(&[("Poisson", Parts(&[("seed", Open)]))])),
-        ("headers", OnlyNames),
-        ("body", Hidden),
         ("cores", Open),
         ("timeout", Open),
         ("max_in_flight", Open),
-        (
-            "connections",
-            Parts(&[
-                ("max_connections", Open),
-                ("connect_timeout", Open),
-                (
-                    "connection_policy",
-                    Parts(&[(
-                        "Mixed",
-                        Parts(&[
-                            ("persistent_ratio", Open),
-                            ("connection_lifetime", DISTRIBUTION),
-                        ]),
-                    )]),
-                ),
-                ("dns_mode", Open),
-                ("tcp_fast_open", Open),
-            ]),
-        ),
         ("control_interval", Open),
-        ("error_threshold", Open),
         (
             "external_metrics",
             Parts(&[("url", UntilQuery), ("field", Open)]),
         ),
-        ("bandwidth", Open),
         ("warmup", Open),
         ("max_requests", Open),
         ("max_errors", Open),
@@ -116,6 +92,57 @@ const TEST: Rule = Rule::Parts({
             "protocol",
             Parts(&[
                 ("type", Open),
+                // HTTP, TCP and Redis
+                (
+                    "connections",
+                    Parts(&[
+                        ("max_connections", Open),
+                        (
+                            "connection_policy",
+                            Parts(&[(
+                                "Mixed",
+                                Parts(&[
+                                    ("persistent_ratio", Open),
+                                    ("connection_lifetime", DISTRIBUTION),
+                                ]),
+                            )]),
+                        ),
+                        ("tcp_fast_open", Open),
+                    ]),
+                ),
+                // HTTP
+                ("method", Open),
+                ("headers", OnlyNames),
+                ("body", Hidden),
+                ("error_threshold", Open),
+                ("connect_timeout", Open),
+                ("dns_mode", Open),
+                ("bandwidth", Open),
+                ("health_sample_rate", Open),
+                ("http_version", Open),
+                (
+                    "tls_client",
+                    Parts(&[
+                        ("client_cert", Hidden),
+                        ("client_key", Hidden),
+                        ("ca_cert", Open),
+                        ("verify_server", Open),
+                        ("sni_override", Open),
+                        ("cipher_list", Open),
+                        ("disable_session_resumption", Open),
+                    ]),
+                ),
+                ("tracked_response_headers", Open),
+                ("check_md5", Open),
+                (
+                    "response_signal_headers",
+                    Parts(&[
+                        ("header", Open),
+                        ("signal_name", Open),
+                        ("aggregation", Open),
+                    ]),
+                ),
+                // TCP and UDP
                 ("payload_hex", Hidden),
                 ("max_response_bytes", Open),
                 // TCP
@@ -141,35 +168,11 @@ const TEST: Rule = Rule::Parts({
                 ("args", Hidden),
             ]),
         ),
-        ("http_version", Open),
-        (
-            "tls_client",
-            Parts(&[
-                ("client_cert", Hidden),
-                ("client_key", Hidden),
-                ("ca_cert", Open),
-                ("verify_server", Open),
-                ("sni_override", Open),
-                ("cipher_list", Open),
-                ("disable_session_resumption", Open),
-            ]),
-        ),
         ("max_bytes", Open),
-        ("tracked_response_headers", Open),
-        ("check_md5", Open),
-        (
-            "response_signal_headers",
-            Parts(&[
-                ("header", Open),
-                ("signal_name", Open),
-                ("aggregation", Open),
-            ]),
-        ),
         (
             "event_log",
             Parts(&[("output_dir", Open), ("sample_rate", Open)]),
         ),
-        ("health_sample_rate", Open),
         ("control_trace", Open),
         ("criteria", Open),
     ]
@@ -393,6 +396,8 @@ mod tests {
         };
         let hex: String = SECRET.bytes().map(|b| format!("{b:02x}")).collect();
         let zero = json!({"type": "Fixed", "params": 0});
+        let connections = json!({"max_connections": null, "connection_policy": "KeepAlive",
+            "tcp_fast_open": false});
         for (option, value, shown) in [
             (
                 "targets",
@@ -405,12 +410,16 @@ mod tests {
                 json!({"url": "http://a/b?[hidden]", "field": "load"}),
             ),
             (
-                "headers",
+                "protocol/headers",
                 json!([["Authorization", "secret"], ["X", "secret"]]),
                 json!([["Authorization", HIDDEN], ["X", HIDDEN]]),
             ),
-            ("body", SECRET.into(), HIDDEN.into()),
-            ("body", json!({"base64": base64(SECRET)}), HIDDEN.into()),
+            ("protocol/body", SECRET.into(), HIDDEN.into()),
+            (
+                "protocol/body",
+                json!({"base64": base64(SECRET)}),
+                HIDDEN.into(),
+            ),
             (
                 "plugin",
                 json!({"plugin_type": "Lua", "source": base64(SECRET)}),
@@ -427,17 +436,19 @@ mod tests {
                                    "response_size": zero}),
                 json!({"type": "Tcp", "mode": "echo", "payload_hex": HIDDEN,
                                    "framing": "raw", "request_size": zero,
-                                   "response_size": zero, "expect_response": true}),
+                                   "response_size": zero, "expect_response": true,
+                                   "connections": connections}),
             ),
             (
                 "protocol",
                 json!({"type": "Redis", "password": SECRET, "db": 1,
                                    "command": "SET", "args": ["key", SECRET]}),
                 json!({"type": "Redis", "password": HIDDEN, "db": 1,
-                                   "command": "SET", "args": HIDDEN}),
+                                   "command": "SET", "args": HIDDEN,
+                                   "connections": connections}),
             ),
             (
-                "tls_client",
+                "protocol/tls_client",
                 json!({"client_cert": "mine", "client_key": SECRET, "ca_cert": "ca"}),
                 json!({"client_cert": HIDDEN, "client_key": HIDDEN, "ca_cert": "ca",
                                    "verify_server": true, "sni_override": null,
@@ -446,8 +457,9 @@ mod tests {
         ] {
             let mut test = serde_json::to_value(TestConfig::default()).unwrap();
             let mut expected = test.clone();
-            test[option] = value;
-            expected[option] = shown;
+            let at = format!("/{option}");
+            *test.pointer_mut(&at).unwrap() = value;
+            *expected.pointer_mut(&at).unwrap() = shown;
             let test: TestConfig = serde_json::from_value(test).unwrap();
             let hidden = serde_json::to_value(WithoutContent(test)).unwrap();
             assert_eq!(hidden, expected, "{option}");
@@ -470,8 +482,16 @@ mod tests {
         let tcp = sizes
             .clone()
             .map(|size| json!({"type": "Tcp", "request_size": size, "response_size": size}));
-        let connections = sizes.map(|size| json!({"connection_policy": {"Mixed": mixed(size)}}));
+        let mixed = sizes.map(|size| json!({"connection_policy": {"Mixed": mixed(size)}}));
+        let policies = ["KeepAlive", "AlwaysNew", "NoReuse"];
+        let policies = policies.map(|policy| json!({"connection_policy": policy}));
+        let http = mixed
+            .into_iter()
+            .chain(policies)
+            .map(|connections| json!({"type": "Http", "connections": connections}));
         let protocols = [
+            json!({"type": "Http", "tls_client": {},
+                "response_signal_headers": [{"header": "a"}]}),
             json!({"type": "Udp"}),
             json!({"type": "Dns"}),
             json!({"type": "Redis"}),
@@ -498,9 +518,6 @@ mod tests {
         let others = [
             ("scheduler", json!({"Poisson": {"seed": 1}})),
             ("scheduler", json!("ConstantRate")),
-            ("connections", json!({"connection_policy": "KeepAlive"})),
-            ("connections", json!({"connection_policy": "AlwaysNew"})),
-            ("connections", json!({"connection_policy": "NoReuse"})),
             (
                 "external_metrics",
                 json!({"url": "http://a/", "field": "b"}),
@@ -509,13 +526,10 @@ mod tests {
                 "plugin",
                 json!({"plugin_type": "Lua", "source": "", "limits": {}}),
             ),
-            ("tls_client", json!({})),
-            ("response_signal_headers", json!([{"header": "a"}])),
             ("event_log", json!({"output_dir": "a"})),
         ];
         let named = |name: &'static str| move |value: Value| (name, value);
-        let samples = connections.map(named("connections")).into_iter();
-        let samples = samples.chain(tcp.into_iter().chain(protocols).map(named("protocol")));
+        let samples = http.chain(tcp).chain(protocols).map(named("protocol"));
         let samples = samples.chain(rates.map(named("rate"))).chain(others);
         let samples = samples.map(|(option, value)| {
             let mut test = serde_json::to_value(TestConfig::default()).unwrap();
@@ -567,16 +581,16 @@ mod tests {
                 variants!(SchedulerConfig: ConstantRate Poisson),
             ),
             (
-                "/connections/connection_policy",
+                "/protocol/connections/connection_policy",
                 variants!(ConnectionPolicy: KeepAlive AlwaysNew NoReuse Mixed),
             ),
             (
-                "/connections/connection_policy/Mixed/connection_lifetime/type",
+                "/protocol/connections/connection_policy/Mixed/connection_lifetime/type",
                 distributions,
             ),
             (
                 "/protocol/type",
-                variants!(ProtocolConfig: Tcp Udp Dns Redis),
+                variants!(ProtocolConfig: Http Tcp Udp Dns Redis),
             ),
             ("/protocol/request_size/type", distributions),
             ("/protocol/response_size/type", distributions),

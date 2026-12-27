@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use netanvil_core::GenericTestBuilder;
-use netanvil_types::{RateConfig, RequestGenerator, RequestTransformer, TestConfig};
+use netanvil_types::{
+    HttpProtocolConfig, ProtocolConfig, RateConfig, RequestGenerator, RequestTransformer,
+    TestConfig,
+};
 use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
 #[test]
@@ -15,7 +18,10 @@ fn test_udp_echo() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -55,7 +61,10 @@ fn test_udp_fire_and_forget() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -91,8 +100,11 @@ fn test_udp_no_server_timeout() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 10.0 },
         cores: 1,
-        error_threshold: 0,
         timeout: Some(Duration::from_millis(200)),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 

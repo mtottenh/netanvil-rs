@@ -7,7 +7,8 @@ use netanvil_agent::testing::{Script, Stage, Told};
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_serve::{ClientTls, Kind};
-use netanvil_types::{ProtocolConfig, RateConfig, RequestBody, TestConfig};
+use netanvil_test_servers::json;
+use netanvil_types::{HttpProtocolConfig, ProtocolConfig, RateConfig, RequestBody, TestConfig};
 use serde_json::{json, Value};
 
 use crate::agent::PausedAgent;
@@ -65,7 +66,7 @@ impl Agent {
     }
 }
 
-fn config(scheme: &str, protocol: Option<ProtocolConfig>) -> TestConfig {
+fn config(scheme: &str, protocol: ProtocolConfig) -> TestConfig {
     TestConfig {
         targets: vec![format!("{scheme}://127.0.0.1:9")],
         duration: Duration::from_secs(1),
@@ -77,8 +78,8 @@ fn config(scheme: &str, protocol: Option<ProtocolConfig>) -> TestConfig {
     }
 }
 
-fn udp() -> Option<ProtocolConfig> {
-    Some(ProtocolConfig::Udp(Default::default()))
+fn udp() -> ProtocolConfig {
+    ProtocolConfig::Udp(Default::default())
 }
 
 #[test]
@@ -114,12 +115,12 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     };
     let agent = Agent::serve(server, slow_to_load);
 
-    let test = serde_json::to_vec(&config("http", None)).unwrap();
+    let test = serde_json::to_vec(&config("http", ProtocolConfig::default())).unwrap();
     let content = Some(("application/json", test));
     let leader = &*agent.client;
     let (status, error, took) = agent.agent.request(leader, "POST", "/test/start", content);
     assert_eq!((status, took), (500, Duration::from_secs(15)));
-    let error: Value = serde_json::from_slice(&error).unwrap();
+    let error = json::read(&error).unwrap();
     assert!(error["error"].as_str().unwrap().contains("timed out"));
     // The test is still being prepared, but the node is free.
     assert!(agent.is_idle());
@@ -131,7 +132,12 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
         .agent
         .runner
         .script(|script| *script = Script::default());
-    assert_eq!(agent.start_test(&config("http", None)).0, 200);
+    assert_eq!(
+        agent
+            .start_test(&config("http", ProtocolConfig::default()))
+            .0,
+        200
+    );
     agent.agent.sleep(Duration::from_secs(1));
     assert!(agent.is_idle());
     assert_eq!(agent.get("/test/result")["total_requests"], 10);
@@ -152,7 +158,7 @@ fn unusable_headers_are_refused() {
     let long = Duration::from_secs(300);
     let http_test = TestConfig {
         duration: long,
-        ..config("http", None)
+        ..config("http", ProtocolConfig::default())
     };
     let udp_test = TestConfig {
         duration: long,
@@ -178,9 +184,12 @@ fn a_content_length_is_checked_against_the_body_of_the_running_test() {
     let agent = Agent::start();
     let test = TestConfig {
         duration: Duration::from_secs(300),
-        method: "POST".into(),
-        body: Some(RequestBody(b"abc".to_vec())),
-        ..config("http", None)
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            method: "POST".into(),
+            body: Some(RequestBody(b"abc".to_vec())),
+            ..Default::default()
+        }),
+        ..config("http", ProtocolConfig::default())
     };
     assert_eq!(agent.start_test(&test).0, 200);
     for (length, expected) in [("5", 400), ("3", 200)] {

@@ -10,6 +10,7 @@ use netanvil_proto::cluster::*;
 use netanvil_proto::log::{Level, Log};
 use netanvil_proto::watch::{Kind as Failure, Role};
 use netanvil_serve::{ClientTls, Kind};
+use netanvil_test_servers::json;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{EventLogOutput, FirstErrors, Placement, RateConfig, TestConfig, HIDDEN};
 use serde::Serialize;
@@ -83,7 +84,10 @@ impl Agent {
             .json(body)
             .send()
             .unwrap();
-        (reply.status().as_u16(), reply.json().unwrap())
+        (
+            reply.status().as_u16(),
+            json::read(reply.text().unwrap()).unwrap(),
+        )
     }
 
     /// `None` if the command was carried out, or the code of the refusal.

@@ -8,7 +8,7 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
 use netanvil_proto::log::{Level, Log};
-use netanvil_proto::watch::{Kind as Failure, Role};
+use netanvil_proto::watch::{Kind as Failure, Role, Thread};
 use netanvil_serve::{ClientTls, Kind};
 use netanvil_test_servers::json;
 use netanvil_test_servers::recording::{self, Recording};
@@ -269,19 +269,27 @@ fn a_leader_learns_about_threads_and_reads_the_log_if_it_asks() {
         lines_after: Some(line.number),
         closely: true,
     };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Who looks at the threads is less important than everything else. On a busy
+    // machine, what it sees first may not be the first interval of the test, so
+    // that it does not know what was sent, or may be too short for the kernel to
+    // have counted any work. A later answer knows both.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let ([timer, worker], window) = loop {
         std::thread::sleep(Duration::from_millis(500));
         let report = agent.report_with("t", Some(question.clone()));
         let details = report.details.unwrap();
         assert_eq!(details.lines, []);
-        if let Ok(threads) = <[_; 2]>::try_from(details.threads) {
-            break (
-                threads,
-                report.window.expect("the window that they go with"),
-            );
+        if let Ok(threads) = <[Thread; 2]>::try_from(details.threads) {
+            let figures = &threads[1].figures;
+            let has_work = threads[1].time.is_some_and(|time| time.works > 0.0);
+            if figures.sent.is_some() && has_work {
+                break (
+                    threads,
+                    report.window.expect("the window that they go with"),
+                );
+            }
         }
-        assert!(Instant::now() < deadline, "nothing about its threads");
+        assert!(Instant::now() < deadline, "not enough about its threads");
     };
     assert_eq!((timer.role, worker.role), (Role::Timer, Role::Worker(0)));
     assert_eq!(worker.figures.asked, Some(200.0));
@@ -289,7 +297,7 @@ fn a_leader_learns_about_threads_and_reads_the_log_if_it_asks() {
     assert_eq!(worker.figures.failed(Failure::Rejected).unwrap().total, 0);
     // The kernel has been asked as well.
     let time = worker.time.unwrap();
-    assert!(time.works > 0.0 && time.waits < 1.0, "{time:?}");
+    assert!(time.waits < 1.0, "{time:?}");
     assert!(!worker.cpus.unwrap().is_empty());
     assert!(worker.others.is_some());
 

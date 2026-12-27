@@ -1,7 +1,8 @@
 //! Tests that stop or give up a test while its plugin loads. Whatever is left
 //! loading counts for every agent of the process, which refuses other tests if
 //! it takes long, as it can on a busy machine. So these tests are a program of
-//! their own, run one at a time, and each waits until nothing is left.
+//! their own, run one at a time, and each waits until the engine counts no
+//! thread that was left behind.
 
 mod running;
 

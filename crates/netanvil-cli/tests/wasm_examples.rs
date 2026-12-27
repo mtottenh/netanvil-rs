@@ -17,7 +17,9 @@ use netanvil_types::{
 };
 
 /// Build the crate in this directory of the repository as it is committed:
-/// with its lock file and without warnings. Returns the module.
+/// with its lock file. Returns the module. Warnings are not errors here, as these
+/// tests also run with releases of Rust that are newer than the plugins: the
+/// job `clippy` of the CI refuses them, with its fixed release.
 fn build(directory: &str, module: &str) -> PathBuf {
     let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("wasm");
     let status = Command::new(env!("CARGO"))
@@ -32,9 +34,9 @@ fn build(directory: &str, module: &str) -> PathBuf {
         .arg(shop::repository().join(directory).join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&target_dir)
-        // Takes the place of the flags below if it is set.
+        // The flags of this build are not those of the plugins.
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env("RUSTFLAGS", "-D warnings")
+        .env("RUSTFLAGS", "")
         .status()
         .unwrap();
     assert!(

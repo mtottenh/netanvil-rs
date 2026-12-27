@@ -37,11 +37,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          rustup toolchain install "$LINT_RUST" --profile minimal --component clippy
+          rustup toolchain install "$LINT_RUST" --profile minimal --component clippy --target wasm32-wasip1
           echo "RUSTUP_TOOLCHAIN=$LINT_RUST" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       # With the feature, so that the tests of the WASM examples are checked too.
       - run: cargo clippy --locked --all-targets --features netanvil-cli/wasm-examples -- -D warnings
+      # The WASM plugins of the repository are workspaces of their own, which
+      # the command above does not reach.
+      - run: |
+          for manifest in examples/*/Cargo.toml crates/netanvil-plugin/guest-wasm/Cargo.toml; do
+            cargo clippy --locked --all-targets --target wasm32-wasip1 --manifest-path "$manifest" -- -D warnings
+          done
       - run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -93,7 +99,7 @@ jobs:
           cargo test --locked --no-fail-fast -p netanvil-agent $NO_LUAJIT
 
   # The feature wasm-examples adds the tests that build the WASM plugins of the
-  # repository, without warnings and with their lock files, and run them.
+  # repository, with their lock files, and run them.
   test:
     runs-on: ubuntu-24.04
     steps:

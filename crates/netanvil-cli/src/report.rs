@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use netanvil_core::ProgressUpdate;
-use netanvil_proto::result::{AgentSection, SaturationSection};
+use netanvil_proto::result::{AgentSection, Figures, SaturationSection, Totals};
 use netanvil_proto::ResultDocument;
 use netanvil_types::text::printable;
 use netanvil_types::{
@@ -18,30 +18,88 @@ pub struct Report<'a>(pub &'a ResultDocument);
 
 impl fmt::Display for Report<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let r = &self.0.figures;
-        let t = &r.totals;
+        // Without `..`, so that what is new is shown, or is said not to be.
+        let ResultDocument {
+            figures,
+            agents,
+
+            // `output` has these below the report. The verdict has the notes.
+            error: _,
+            verdict: _,
+            notes: _,
+            // For programs.
+            format_version: _,
+        } = self.0;
+        let &Figures {
+            duration_secs,
+            ref totals,
+            request_rate_rps,
+            throughput_send_mbps,
+            throughput_recv_mbps,
+            latency_p50_ms,
+            latency_p90_ms,
+            latency_p99_ms,
+            latency_max_ms,
+            latency_overflow_count,
+            service_time_p50_ms,
+            service_time_p90_ms,
+            service_time_p99_ms,
+            service_time_max_ms,
+            ref response_header_values,
+            ref saturation,
+            ref warnings,
+
+            // `error` says it, and the log.
+            stuck_threads: _,
+        } = figures;
+        let &Totals {
+            total_requests,
+            total_errors,
+            error_ratio,
+            generator_errors,
+            in_flight_drops,
+            abandoned_requests,
+            unanswered,
+            bytes_sent,
+            bytes_received,
+            packets,
+            tcp_fast_open,
+            md5_mismatches,
+            event_log_drops,
+
+            // Below, by kind.
+            rejected: _,
+            not_connected: _,
+            timeouts: _,
+            broken: _,
+            client_errors: _,
+            // In `first_error`.
+            first_errors: _,
+            // In `client_saturation`.
+            backpressure_drops: _,
+        } = totals;
 
         writeln!(f)?;
         writeln!(f, "━━━ Results {}", "━".repeat(37))?;
-        let duration = Duration::from_secs_f64(r.duration_secs.unwrap_or(0.0).max(0.0));
+        let duration = Duration::from_secs_f64(duration_secs.unwrap_or(0.0).max(0.0));
         writeln!(f, "  Duration:        {duration:>10.2?}")?;
-        writeln!(f, "  Total requests:  {:>10}", t.total_requests)?;
-        writeln!(f, "  Total errors:    {:>10}", t.total_errors)?;
-        for kind in FailureKind::OF_ERRORS {
-            if let Some(count) = some(t.failed(kind)) {
+        writeln!(f, "  Total requests:  {:>10}", total_requests)?;
+        writeln!(f, "  Total errors:    {:>10}", total_errors)?;
+        for kind in FailureKind::of_errors() {
+            if let Some(count) = some(totals.failed(kind)) {
                 writeln!(f, "    {count:>23}  {}", kind.describe())?;
                 self.first_error(f, kind)?;
             }
         }
-        if let Some(count) = some(t.generator_errors) {
+        if let Some(count) = some(generator_errors) {
             writeln!(
                 f,
                 "  Not generated:   {count:>10}  (generate() failed, nothing sent)"
             )?;
             self.first_error(f, FailureKind::GeneratorError)?;
         }
-        writeln!(f, "  Request rate:    {:>10.1} req/s", r.request_rate_rps)?;
-        let error_rate = match t.error_ratio {
+        writeln!(f, "  Request rate:    {:>10.1} req/s", request_rate_rps)?;
+        let error_rate = match error_ratio {
             Some(ratio) => format!("{:>10.2}% of the requests with an outcome", ratio * 100.0),
             None => format!("{:>11}", "n/a"),
         };
@@ -51,20 +109,20 @@ impl fmt::Display for Report<'_> {
             (
                 "Latency of successful requests:",
                 [
-                    r.latency_p50_ms,
-                    r.latency_p90_ms,
-                    r.latency_p99_ms,
-                    r.latency_max_ms,
+                    latency_p50_ms,
+                    latency_p90_ms,
+                    latency_p99_ms,
+                    latency_max_ms,
                 ],
-                r.latency_overflow_count,
+                latency_overflow_count,
             ),
             (
                 "Service time (without client-side delay):",
                 [
-                    r.service_time_p50_ms,
-                    r.service_time_p90_ms,
-                    r.service_time_p99_ms,
-                    r.service_time_max_ms,
+                    service_time_p50_ms,
+                    service_time_p90_ms,
+                    service_time_p99_ms,
+                    service_time_max_ms,
                 ],
                 None,
             ),
@@ -79,7 +137,7 @@ impl fmt::Display for Report<'_> {
                 writeln!(f, "    off scale:     {count:>10} (longer than max)")?;
             }
             // The same that count as slower than all others in pass/fail criteria.
-            if let Some(count) = some(t.unanswered) {
+            if let Some(count) = some(unanswered) {
                 writeln!(
                     f,
                     "    not included:  {count:>10} (waited in vain, slower than those above)"
@@ -89,8 +147,8 @@ impl fmt::Display for Report<'_> {
 
         self.connection_wait(f)?;
 
-        let not_sent = some(t.in_flight_drops);
-        let abandoned = some(t.abandoned_requests);
+        let not_sent = some(in_flight_drops);
+        let abandoned = some(abandoned_requests);
         if not_sent.or(abandoned).is_some() {
             writeln!(f)?;
             writeln!(f, "  Requests without a result:")?;
@@ -108,28 +166,28 @@ impl fmt::Display for Report<'_> {
             }
         }
 
-        for (header, counts) in &r.response_header_values {
+        for (header, counts) in response_header_values {
             writeln!(f)?;
             writeln!(f, "  Values of {}:", printable(header))?;
             for (value, count) in counts.most_common(10) {
                 writeln!(f, "    {count:>23}  {value}")?;
             }
         }
-        if let Some(count) = some(t.md5_mismatches) {
+        if let Some(count) = some(md5_mismatches) {
             writeln!(f)?;
             writeln!(f, "  MD5 mismatches:  {count:>10}")?;
         }
-        if let Some(count) = some(t.event_log_drops) {
+        if let Some(count) = some(event_log_drops) {
             writeln!(f)?;
             writeln!(f, "  Event log:       {count:>10} requests are missing")?;
         }
-        if let Some(loss) = t.packets.and_then(|p| p.counters().describe_loss()) {
+        if let Some(loss) = packets.and_then(|p| p.counters().describe_loss()) {
             writeln!(f)?;
             // The first number is aligned with those above.
             let indent = 10_usize.saturating_sub(loss.find('%').unwrap_or(0));
             writeln!(f, "  Packet loss:     {:indent$}{loss}", "")?;
         }
-        if let Some(fast_open) = t.tcp_fast_open {
+        if let Some(fast_open) = tcp_fast_open {
             writeln!(f)?;
             writeln!(
                 f,
@@ -139,8 +197,8 @@ impl fmt::Display for Report<'_> {
             )?;
         }
 
-        let sent = some(t.bytes_sent).zip(r.throughput_send_mbps);
-        let received = some(t.bytes_received).zip(r.throughput_recv_mbps);
+        let sent = some(bytes_sent).zip(throughput_send_mbps);
+        let received = some(bytes_received).zip(throughput_recv_mbps);
         if sent.or(received).is_some() {
             writeln!(f)?;
             writeln!(f, "  Throughput:")?;
@@ -153,15 +211,15 @@ impl fmt::Display for Report<'_> {
         }
 
         self.client_saturation(f)?;
-        if let Some(assessment) = describe_assessment(&r.saturation) {
+        if let Some(assessment) = describe_assessment(saturation) {
             writeln!(f)?;
             writeln!(f, "  Assessment:      {assessment}")?;
         }
-        for warning in &r.warnings {
+        for warning in warnings {
             writeln!(f)?;
             writeln!(f, "  Warning: {}", printable(warning))?;
         }
-        if let Some(agents) = &self.0.agents {
+        if let Some(agents) = agents {
             writeln!(f)?;
             writeln!(f, "  Agents:")?;
             agents
@@ -219,39 +277,70 @@ impl Report<'_> {
     fn client_saturation(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let r = &self.0.figures;
         let s = &r.saturation;
+        let &SaturationSection {
+            backpressure_ratio,
+            timer_delay_mean_ms,
+            timer_delay_max_ms,
+            worker_delay_mean_ms,
+            worker_delay_max_ms,
+            task_delay_mean_ms,
+            task_delay_max_ms,
+            scheduling_delay_mean_ms,
+            scheduling_delay_max_ms,
+            delayed_request_ratio,
+
+            // In `describe_workers_behind`.
+            workers_behind: _,
+            worst_workers: _,
+            // In `describe_assessment`.
+            assessment: _,
+            client_signals: _,
+            server_signals: _,
+            only_some_workers_behind: _,
+            // In `connection_wait`.
+            connection_wait_mean_ms: _,
+            connection_wait_max_ms: _,
+            connection_wait_ratio: _,
+            service_time_usual_ms: _,
+            service_time_mean_ms: _,
+            // Only for programs.
+            handout_lead_mean_ms: _,
+            spin_ratio: _,
+            rate_achievement_ratio: _,
+            cpu_affinity_ratio: _,
+            tcp_rtt_mean_ms: _,
+            tcp_rtt_max_ms: _,
+            tcp_retransmit_ratio: _,
+        } = s;
         let dropped = some(r.totals.backpressure_drops);
-        let is_late = s.scheduling_delay_mean_ms.is_some_and(|ms| ms > 1.0)
-            || s.delayed_request_ratio.is_some_and(|ratio| ratio > 0.01);
+        let is_late = scheduling_delay_mean_ms.is_some_and(|ms| ms > 1.0)
+            || delayed_request_ratio.is_some_and(|ratio| ratio > 0.01);
         if dropped.is_none() && !is_late {
             return Ok(());
         }
         writeln!(f)?;
         writeln!(f, "  Client saturation:")?;
         if let Some(count) = dropped {
-            let percent = s.backpressure_ratio.unwrap_or(0.0) * 100.0;
+            let percent = backpressure_ratio.unwrap_or(0.0) * 100.0;
             writeln!(f, "    Backpressure:  {count:>10} dropped ({percent:.1}%)")?;
         }
         if let Some(workers) = describe_workers_behind(s) {
             writeln!(f, "    Behind others: {workers}")?;
         }
         for (name, mean, max) in [
-            ("Timer delay: ", s.timer_delay_mean_ms, s.timer_delay_max_ms),
-            (
-                "Worker delay:",
-                s.worker_delay_mean_ms,
-                s.worker_delay_max_ms,
-            ),
-            ("Task delay:  ", s.task_delay_mean_ms, s.task_delay_max_ms),
+            ("Timer delay: ", timer_delay_mean_ms, timer_delay_max_ms),
+            ("Worker delay:", worker_delay_mean_ms, worker_delay_max_ms),
+            ("Task delay:  ", task_delay_mean_ms, task_delay_max_ms),
             (
                 "Total delay: ",
-                s.scheduling_delay_mean_ms,
-                s.scheduling_delay_max_ms,
+                scheduling_delay_mean_ms,
+                scheduling_delay_max_ms,
             ),
         ] {
             let (mean, max) = (latency(mean), latency(max));
             writeln!(f, "    {name}  {mean:>10} mean, {max} max")?;
         }
-        if let Some(ratio) = s.delayed_request_ratio {
+        if let Some(ratio) = delayed_request_ratio {
             writeln!(f, "    Delayed (>1ms):{:>10.1}% of requests", ratio * 100.0)?;
         }
         Ok(())
@@ -259,18 +348,29 @@ impl Report<'_> {
 }
 
 fn describe_agent(f: &mut fmt::Formatter<'_>, agent: &AgentSection) -> fmt::Result {
-    let r = &agent.figures;
+    let AgentSection {
+        id,
+        status,
+        error,
+        figures: r,
+
+        // Only for programs.
+        addr: _,
+        certificate: _,
+        target_rps: _,
+        workers: _,
+    } = agent;
     writeln!(
         f,
         "    {}: {} requests, {:.1} req/s, {} errors, p99 {}",
-        printable(&agent.id),
+        printable(id),
         r.totals.total_requests,
         r.request_rate_rps,
         r.totals.total_errors,
         latency(r.latency_p99_ms),
     )?;
-    if let Some(error) = &agent.error {
-        writeln!(f, "      {}: {}", agent.status, printable(error))?;
+    if let Some(error) = error {
+        writeln!(f, "      {status}: {}", printable(error))?;
     }
     if let Some(workers) = describe_workers_behind(&r.saturation) {
         writeln!(f, "      behind others: {workers}")?;
@@ -458,6 +558,16 @@ mod tests {
             assert!(!text.contains(unknown), "{unknown} is in {text}");
         }
         assert!(!report(&with(Counts::default(), 0)).contains("not included"));
+    }
+
+    #[test]
+    fn a_note_about_the_rate_is_said_once() {
+        let mut result = with(Counts::default(), 0);
+        result.rate_warnings = vec!["the signal was missing".into()];
+        assert_eq!(document(&result, None, None).notes, result.rate_warnings);
+        let judged = document(&result, None, Some(result.judge(&[])));
+        assert!(judged.notes.is_empty(), "{:?}", judged.notes);
+        assert_eq!(judged.verdict.unwrap().notes, result.rate_warnings);
     }
 
     fn saturated(signals: &[ServerSignal]) -> TestResult {

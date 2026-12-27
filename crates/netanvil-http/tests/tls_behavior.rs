@@ -245,7 +245,7 @@ fn build_connector_with_custom_ca_succeeds() {
     let config = TlsClientConfig {
         client_cert: None,
         client_key: None,
-        ca_cert: Some(files.ca_cert_path.clone()),
+        ca_cert: Some(files.ca_cert_path.clone().into()),
         verify_server: true,
         sni_override: None,
         cipher_list: None,
@@ -261,9 +261,9 @@ fn build_connector_with_client_cert_succeeds() {
     let files = write_cert_files(&certs);
 
     let config = TlsClientConfig {
-        client_cert: Some(files.client_cert_path.clone()),
-        client_key: Some(files.client_key_path.clone()),
-        ca_cert: Some(files.ca_cert_path.clone()),
+        client_cert: Some(files.client_cert_path.clone().into()),
+        client_key: Some(files.client_key_path.clone().into()),
+        ca_cert: Some(files.ca_cert_path.clone().into()),
         verify_server: true,
         sni_override: None,
         cipher_list: None,
@@ -382,7 +382,7 @@ fn build_connector_with_nonexistent_ca_cert_fails() {
     let config = TlsClientConfig {
         client_cert: None,
         client_key: None,
-        ca_cert: Some("/nonexistent/ca.pem".to_string()),
+        ca_cert: Some("/nonexistent/ca.pem".into()),
         verify_server: true,
         sni_override: None,
         cipher_list: None,
@@ -399,8 +399,8 @@ fn build_connector_with_nonexistent_ca_cert_fails() {
 #[test]
 fn build_connector_with_nonexistent_client_cert_fails() {
     let config = TlsClientConfig {
-        client_cert: Some("/nonexistent/client.pem".to_string()),
-        client_key: Some("/nonexistent/client-key.pem".to_string()),
+        client_cert: Some("/nonexistent/client.pem".into()),
+        client_key: Some("/nonexistent/client-key.pem".into()),
         ca_cert: None,
         verify_server: false,
         sni_override: None,
@@ -427,22 +427,22 @@ fn errors_do_not_repeat_keys() {
     let damaged = format!("-----BEGIN PRIVATE KEY-----\n{secret}!\n-----END PRIVATE KEY-----");
     for bad in [secret, &one_line, &damaged] {
         let base = TlsClientConfig {
-            client_cert: Some(certs.client_cert_pem.clone()),
-            client_key: Some(certs.client_key_pem.clone()),
+            client_cert: Some(certs.client_cert_pem.clone().into()),
+            client_key: Some(certs.client_key_pem.clone().into()),
             ..Default::default()
         };
         let bad = Some(bad.to_owned());
         for (config, what) in [
             (
                 TlsClientConfig {
-                    client_key: bad.clone(),
+                    client_key: bad.clone().map(Into::into),
                     ..base.clone()
                 },
                 "client key",
             ),
             (
                 TlsClientConfig {
-                    client_cert: bad.clone(),
+                    client_cert: bad.clone().map(Into::into),
                     ..base.clone()
                 },
                 "client certificate",
@@ -463,7 +463,7 @@ fn errors_do_not_repeat_keys() {
             ),
             (
                 TlsClientConfig {
-                    ca_cert: bad.clone(),
+                    ca_cert: bad.clone().map(Into::into),
                     ..base.clone()
                 },
                 "CA certificate",
@@ -526,7 +526,7 @@ fn https_request_with_custom_ca_succeeds() {
         let config = TlsClientConfig {
             client_cert: None,
             client_key: None,
-            ca_cert: Some(files.ca_cert_path.clone()),
+            ca_cert: Some(files.ca_cert_path.clone().into()),
             verify_server: true,
             sni_override: None,
             cipher_list: None,
@@ -559,9 +559,9 @@ fn https_mtls_with_client_cert_succeeds() {
 
     rt.block_on(async {
         let config = TlsClientConfig {
-            client_cert: Some(files.client_cert_path.clone()),
-            client_key: Some(files.client_key_path.clone()),
-            ca_cert: Some(files.ca_cert_path.clone()),
+            client_cert: Some(files.client_cert_path.clone().into()),
+            client_key: Some(files.client_key_path.clone().into()),
+            ca_cert: Some(files.ca_cert_path.clone().into()),
             verify_server: true,
             sni_override: None,
             cipher_list: None,
@@ -597,7 +597,7 @@ fn https_mtls_without_client_cert_fails_when_server_requires_it() {
         let config = TlsClientConfig {
             client_cert: None,
             client_key: None,
-            ca_cert: Some(files.ca_cert_path.clone()),
+            ca_cert: Some(files.ca_cert_path.clone().into()),
             verify_server: true,
             sni_override: None,
             cipher_list: None,

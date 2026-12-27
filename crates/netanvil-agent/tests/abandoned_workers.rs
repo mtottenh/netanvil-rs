@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_serve::{ClientTls, Kind};
-use netanvil_test_servers::recording;
+use netanvil_test_servers::{json, recording};
 use netanvil_types::{PluginConfig, PluginLimits, PluginType, RateConfig, TestConfig};
 use serde_json::Value;
 
@@ -30,7 +30,7 @@ fn a_test_abandoned_while_its_workers_load_is_stopped() {
         .unwrap();
     let get = |path: &str| -> Value {
         let reply = client.get(format!("{url}{path}")).send();
-        reply.unwrap().json().unwrap()
+        json::read(reply.unwrap().text().unwrap()).unwrap()
     };
 
     let target = recording::http();
@@ -63,7 +63,7 @@ fn a_test_abandoned_while_its_workers_load_is_stopped() {
         .send()
         .unwrap();
     let status = reply.status().as_u16();
-    let body: Value = reply.json().unwrap();
+    let body: Value = json::read(reply.text().unwrap()).unwrap();
     assert_eq!(status, 500, "{body}");
     assert!(body["error"].as_str().unwrap().contains("timed out"));
     // Freed without waiting for the worker, which has 6 seconds to go.

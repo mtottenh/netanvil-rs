@@ -202,11 +202,10 @@ fn distributed_dns_test_with_two_agents() {
         cores: 1,
         timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
-        error_threshold: 0,
-        protocol: Some(ProtocolConfig::Dns(DnsProtocolConfig {
+        protocol: ProtocolConfig::Dns(DnsProtocolConfig {
             domains: vec!["example.com".into(), "test.com".into(), "foo.bar".into()],
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     };
 

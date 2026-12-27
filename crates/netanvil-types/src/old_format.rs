@@ -1,9 +1,11 @@
-//! Reads tests as releases up to 0.1.36 wrote them.
+//! Reads tests as releases up to 0.1.36 wrote them, and versions built from source
+//! after it.
 //!
-//! There were two forms: that of `POST /tests`, which a leader daemon also stored,
-//! and that of `POST /test/start` and of files for `--rate-config`. Both are
-//! translated to the current one here, and nowhere else are the old names known.
-//! Fields that only development versions had are read, too.
+//! The releases had two forms: that of `POST /tests`, which a leader daemon also
+//! stored, and that of `POST /test/start` and of files for `--rate-config`. After them,
+//! there was one form with the names of today, but with the options of HTTP and of
+//! connections beside those of the protocol. All are translated to the current one here,
+//! and nowhere else are the old names known.
 //!
 //! A stored test is accepted. In a request, the old format is an error, which
 //! [shows the same test](explain_test) in the current one.
@@ -13,72 +15,111 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
-use crate::config::{RateConfig, TestConfig};
+use crate::config::{ProtocolConfig, RateConfig, TestConfig};
 use crate::error::{NetAnvilError, Result};
 use crate::parse::{format_duration, parse_duration};
 use crate::target::public_part;
 
-/// Every field of the two forms, and where it is now.
-const FIELDS: &[(&str, &str)] = &[
-    ("targets", "/targets"),
-    ("method", "/method"),
-    ("duration", "/duration"),
-    ("rate", "/rate"),
-    ("headers", "/headers"),
-    ("body", "/body"),
-    ("num_cores", "/cores"),
-    ("error_status_threshold", "/error_threshold"),
-    ("scheduler", "/scheduler"),
-    ("http_version", "/http_version"),
-    ("protocol", "/protocol"),
-    ("plugin", "/plugin"),
-    ("external_metrics_url", "/external_metrics/url"),
-    ("external_metrics_field", "/external_metrics/field"),
-    ("response_signal_headers", "/response_signal_headers"),
-    ("max_requests", "/max_requests"),
-    ("autostop_threshold", "/max_errors"),
-    ("refusestop_threshold", "/max_refused"),
-    ("target_bytes", "/max_bytes"),
-    ("graceful_shutdown", NO_DRAIN),
-    ("spin", "/spin"),
-    ("drain_timeout", "/drain_timeout"),
-    ("control_interval", "/control_interval"),
-    ("warmup_duration", "/warmup"),
-    ("health_sample_rate", "/health_sample_rate"),
-    ("control_trace", "/control_trace"),
-    ("bandwidth_limit_bps", "/bandwidth"),
-    ("tls_client", "/tls_client"),
-    ("tracked_response_headers", "/tracked_response_headers"),
-    ("md5_check_enabled", "/check_md5"),
-    ("event_log", "/event_log"),
-    ("criteria", "/criteria"),
-    // As `POST /tests` had them.
-    ("timeout", "/timeout"),
-    ("connect_timeout", "/connections/connect_timeout"),
-    ("connection_policy", "/connections/connection_policy"),
-    ("dns_mode", "/connections/dns_mode"),
-    ("max_connections", MAX_CONNECTIONS),
-    ("max_in_flight", "/max_in_flight"),
-    // As `POST /test/start` had them.
-    ("connections.request_timeout", "/timeout"),
+/// Which of the old forms a test is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// One of the two of 0.1.36, with the fields that were added to them before they
+    /// were replaced.
+    Released,
+    /// The one after them.
+    BetweenReleases,
+}
+
+/// Where a field is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// For every protocol.
+    Test(&'static str),
+    /// Only HTTP had an effect.
+    Http(&'static str),
+    /// Without an effect on protocols that have no connections.
+    Connections(&'static str),
+    /// If this was `false`, nobody waited for requests in flight. Now a drain timeout
+    /// of 0 says so.
+    NoDrain,
+}
+
+use Place::{Connections, Http, Test};
+
+/// The fields that had the same name in all forms.
+const COMMON: &[(&str, Place)] = &[
+    ("targets", Test("/targets")),
+    ("duration", Test("/duration")),
+    ("rate", Test("/rate")),
+    ("scheduler", Test("/scheduler")),
+    ("timeout", Test("/timeout")),
+    ("max_in_flight", Test("/max_in_flight")),
+    ("control_interval", Test("/control_interval")),
+    ("plugin", Test("/plugin")),
+    ("max_requests", Test("/max_requests")),
+    ("drain_timeout", Test("/drain_timeout")),
+    ("spin", Test("/spin")),
+    ("event_log", Test("/event_log")),
+    ("control_trace", Test("/control_trace")),
+    ("criteria", Test("/criteria")),
+    ("method", Http("/method")),
+    ("headers", Http("/headers")),
+    ("body", Http("/body")),
+    ("http_version", Http("/http_version")),
+    ("tls_client", Http("/tls_client")),
+    ("response_signal_headers", Http("/response_signal_headers")),
     (
-        "connections.connect_timeout",
-        "/connections/connect_timeout",
+        "tracked_response_headers",
+        Http("/tracked_response_headers"),
     ),
-    (
-        "connections.connection_policy",
-        "/connections/connection_policy",
-    ),
-    ("connections.dns_mode", "/connections/dns_mode"),
-    ("connections.max_connections_per_core", MAX_CONNECTIONS),
-    ("connections.max_in_flight_per_core", "/max_in_flight"),
+    ("health_sample_rate", Http("/health_sample_rate")),
+    ("connections.connect_timeout", Http("/connect_timeout")),
+    ("connections.dns_mode", Http("/dns_mode")),
+    ("connections.connection_policy", CONNECTION_POLICY),
 ];
 
-const MAX_CONNECTIONS: &str = "/connections/max_connections";
+const RELEASED: &[(&str, Place)] = &[
+    ("num_cores", Test("/cores")),
+    ("error_status_threshold", Http("/error_threshold")),
+    ("external_metrics_url", Test("/external_metrics/url")),
+    ("external_metrics_field", Test("/external_metrics/field")),
+    ("autostop_threshold", Test("/max_errors")),
+    ("refusestop_threshold", Test("/max_refused")),
+    ("target_bytes", Test("/max_bytes")),
+    ("graceful_shutdown", Place::NoDrain),
+    ("warmup_duration", Test("/warmup")),
+    ("bandwidth_limit_bps", Http("/bandwidth")),
+    ("md5_check_enabled", Http("/check_md5")),
+    // As `POST /tests` had them.
+    ("connect_timeout", Http("/connect_timeout")),
+    ("dns_mode", Http("/dns_mode")),
+    ("connection_policy", CONNECTION_POLICY),
+    ("max_connections", MAX_CONNECTIONS),
+    // As `POST /test/start` had them.
+    ("connections.request_timeout", Test("/timeout")),
+    ("connections.max_connections_per_core", MAX_CONNECTIONS),
+    ("connections.max_in_flight_per_core", Test("/max_in_flight")),
+];
 
-/// If this was `false`, nobody waited for requests in flight. Now a drain timeout of 0
-/// says so.
-const NO_DRAIN: &str = "";
+const BETWEEN_RELEASES: &[(&str, Place)] = &[
+    ("cores", Test("/cores")),
+    ("error_threshold", Http("/error_threshold")),
+    ("external_metrics", Test("/external_metrics")),
+    ("max_errors", Test("/max_errors")),
+    ("max_refused", Test("/max_refused")),
+    ("max_bytes", Test("/max_bytes")),
+    ("warmup", Test("/warmup")),
+    ("bandwidth", Http("/bandwidth")),
+    ("check_md5", Http("/check_md5")),
+    ("connections.max_connections", MAX_CONNECTIONS),
+    (
+        "connections.tcp_fast_open",
+        Connections("/connections/tcp_fast_open"),
+    ),
+];
+
+const CONNECTION_POLICY: Place = Connections("/connections/connection_policy");
+const MAX_CONNECTIONS: Place = Connections("/connections/max_connections");
 
 /// Where the current form has durations.
 const DURATIONS: &[&str] = &[
@@ -87,7 +128,7 @@ const DURATIONS: &[&str] = &[
     "/warmup",
     "/drain_timeout",
     "/timeout",
-    "/connections/connect_timeout",
+    "/protocol/connect_timeout",
     "/protocol/loss_timeout",
 ];
 
@@ -119,14 +160,22 @@ pub const OLD_GAINS: &str = "the gains `ki` and `kd` are now `ki_per_s` and `kd_
 const OLD_TRACKING_GAIN: &str = "`tracking_gain` does not exist any more, leave it out";
 
 /// Read a test in one of the old forms. An error can repeat values of the test.
+///
+/// Options that had no effect on the protocol are left out.
 pub fn read_test(old: &Value) -> Result<TestConfig> {
-    let old = old.as_object().ok_or_else(|| invalid("not an object"))?;
-    let missing = ["targets", "duration", "rate"]
-        .into_iter()
-        .find(|name| old.get(*name).is_none_or(Value::is_null));
-    if let Some(name) = missing {
-        return Err(invalid(format!("missing field `{name}`")));
+    read_with_left_out(old).map(|(test, _)| test)
+}
+
+/// Only a test of a version after 0.1.36, whose stored tests have no other sign of it.
+pub fn read_between_releases(old: &Value) -> Result<TestConfig> {
+    match Form::of(old) {
+        Form::BetweenReleases => read_test(old),
+        Form::Released => Err(invalid("not a test of a version between two releases")),
     }
+}
+
+/// The fields of a test, those of its connections with both names.
+fn fields_of(old: &Map<String, Value>) -> Vec<(String, &Value)> {
     let mut fields = Vec::new();
     for (name, value) in old {
         match value.as_object() {
@@ -137,29 +186,119 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
             _ => fields.push((name.clone(), value)),
         }
     }
-    let mut new = to_json(&TestConfig::default());
-    let mut seen = Vec::new();
-    for (name, value) in fields {
-        let path = FIELDS.iter().find(|(old, _)| *old == name);
-        let (_, path) = path.ok_or_else(|| invalid(format!("unknown field `{name}`")))?;
-        if seen.contains(path) {
-            return Err(invalid(format!("`{name}` is there twice")));
+    fields
+}
+
+impl Form {
+    /// A test with only the fields that all forms have means the same in each of them,
+    /// but for its rate and timeout, about which the releases are right.
+    fn of(old: &Value) -> Self {
+        let fields = old.as_object().map(fields_of).unwrap_or_default();
+        let has_one_of = |names: &[(&str, Place)]| {
+            let mut fields = fields.iter();
+            fields.any(|(given, _)| names.iter().any(|(name, _)| name == given))
+        };
+        if has_one_of(BETWEEN_RELEASES) {
+            return Self::BetweenReleases;
         }
-        seen.push(path);
-        if *path == NO_DRAIN {
-            continue;
-        }
-        // Everywhere the same as if the field was missing.
-        if !value.is_null() {
-            let value = match *path {
-                "/rate" => translate_rate(value)?,
-                MAX_CONNECTIONS if name.contains('.') && *value == NO_LIMIT_CHOSEN => Value::Null,
-                _ => value.clone(),
-            };
-            *place(&mut new, path) = value;
+        // In 0.1.36, a test had either connections or this form of the rate.
+        let has_type = old.pointer("/rate/type").is_some();
+        let both = old.get("connections").is_some() && has_type;
+        match both && !has_one_of(RELEASED) {
+            true => Self::BetweenReleases,
+            false => Self::Released,
         }
     }
-    if !seen.contains(&"/timeout") {
+
+    fn place(self, name: &str) -> Option<Place> {
+        let own = match self {
+            Self::Released => RELEASED,
+            Self::BetweenReleases => BETWEEN_RELEASES,
+        };
+        let mut known = COMMON.iter().chain(own);
+        known.find(|(old, _)| *old == name).map(|(_, place)| *place)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Released => "release 0.1.36 and older",
+            Self::BetweenReleases => "versions built from source after release 0.1.36",
+        }
+    }
+}
+
+/// Also returns the names of the fields that were set, but had no effect.
+fn read_with_left_out(old: &Value) -> Result<(TestConfig, Vec<String>)> {
+    let form = Form::of(old);
+    let old = old.as_object().ok_or_else(|| invalid("not an object"))?;
+    let missing = ["targets", "duration", "rate"]
+        .into_iter()
+        .find(|name| old.get(*name).is_none_or(Value::is_null));
+    if let Some(name) = missing {
+        return Err(invalid(format!("missing field `{name}`")));
+    }
+    // There was none for HTTP.
+    let protocol = match old.get("protocol") {
+        None | Some(Value::Null) => ProtocolConfig::default(),
+        Some(protocol) => {
+            // Tests with these are in the current form.
+            if protocol.get("type") == Some(&"Http".into()) || protocol.get("connections").is_some()
+            {
+                return Err(invalid("not the protocol of an old test"));
+            }
+            let mut protocol = protocol.clone();
+            translate_duration(protocol.pointer_mut("/loss_timeout"))?;
+            parse(protocol)?
+        }
+    };
+    let mut new = to_json(&TestConfig {
+        protocol: protocol.clone(),
+        ..Default::default()
+    });
+    let default = to_json(&TestConfig::default());
+    let mut seen = Vec::new();
+    let mut left_out = Vec::new();
+    for (name, value) in fields_of(old) {
+        if name == "protocol" {
+            continue;
+        }
+        let place = form.place(&name);
+        let place = place.ok_or_else(|| invalid(format!("unknown field `{name}`")))?;
+        if seen.contains(&place) {
+            return Err(invalid(format!("`{name}` is there twice")));
+        }
+        seen.push(place);
+        // Everywhere the same as if the field was missing.
+        if value.is_null() {
+            continue;
+        }
+        let (path, has_effect) = match place {
+            Place::NoDrain => continue,
+            Test(path) => (path.to_owned(), true),
+            Http(path) => (format!("/protocol{path}"), protocol.http().is_some()),
+            Connections(path) => (format!("/protocol{path}"), protocol.connections().is_some()),
+        };
+        let mut value = match (place, form) {
+            (Test("/rate"), Form::Released) => translate_rate(value)?,
+            (MAX_CONNECTIONS, Form::Released)
+                if name.contains('.') && *value == NO_LIMIT_CHOSEN =>
+            {
+                Value::Null
+            }
+            _ => value.clone(),
+        };
+        if has_effect {
+            *put(&mut new, &path) = value;
+            continue;
+        }
+        if DURATIONS.contains(&&*path) {
+            translate_duration(Some(&mut value))?;
+        }
+        if default.pointer(&path) != Some(&value) {
+            left_out.push(name);
+        }
+    }
+    if form == Form::Released && !seen.contains(&Test("/timeout")) {
         new["timeout"] = DEFAULT_TIMEOUT.into();
     }
     match old.get("graceful_shutdown") {
@@ -179,19 +318,19 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
             }
         }
     }
-    parse(new)
+    Ok((parse(new)?, left_out))
 }
 
-/// Because of which field [`read_test`] fails, if it is a single one. This does not repeat
-/// its value.
-pub fn unreadable_field(old: &Value) -> Option<&str> {
+/// Because of which field of a stored test `read`, for example [`read_test`], fails, if it is
+/// a single one. This does not repeat its value.
+pub fn unreadable_field(old: &Value, read: fn(&Value) -> Result<TestConfig>) -> Option<&str> {
     let readable = json!({
         "targets": ["http://a"], "duration": "1s", "rate": {"type": "Static", "rps": 1.0},
     });
     let is_unreadable = |(name, value): &(&String, &Value)| {
         let mut only = readable.clone();
         only[name.as_str()] = (*value).clone();
-        read_test(&only).is_err()
+        read(&only).is_err()
     };
     let (name, _) = old.as_object()?.iter().find(is_unreadable)?;
     Some(name)
@@ -203,20 +342,31 @@ pub fn read_rate(old: &Value) -> Result<RateConfig> {
 }
 
 /// What else to say about a test that is too large for [`explain_test`].
-pub const IF_LARGE: &str = "if this test has the format of release 0.1.36 or older, the migration \
-    guide says what has changed. Only small ones are translated";
+pub const IF_LARGE: &str =
+    "if this test has the format of an older version, the migration guide says \
+    what has changed. Only small ones are translated";
 
 /// If this is a test in an old form, an explanation with the same test in the
 /// current one. It does not repeat what may be secret, or long.
 ///
 /// Also if only the gains are old, which must not be taken for new ones.
-pub fn explain_test(old: &Value) -> Option<String> {
-    let mut old = old.clone();
-    let gains = old.get_mut("rate").map(leave_out_gains).unwrap_or_default();
-    if !gains.are_certainly_old() && !has_unknown_null(&old) && is_current::<TestConfig>(&old) {
-        return None;
+pub fn explain_test(given: &Value) -> Option<String> {
+    let form = Form::of(given);
+    let mut old = given.clone();
+    let rate = old.get_mut("rate");
+    let mut gains = rate.map(leave_out_gains).unwrap_or_default();
+    // Only the releases took it without the others.
+    if form == Form::BetweenReleases && !gains.are_certainly_old() {
+        gains = OldGains::default();
+        old = given.clone();
     }
-    let Ok(test) = read_test(&old) else {
+    if !has_null_of_a_release(&old) && is_current::<TestConfig>(&old) {
+        // All of it may be from a release if no field says otherwise.
+        if form == Form::BetweenReleases || !gains.are_certainly_old() {
+            return gains.without_a_test();
+        }
+    }
+    let Ok((test, left_out)) = read_with_left_out(&old) else {
         return gains.without_a_test();
     };
     let mut new = to_json(&test);
@@ -234,9 +384,18 @@ pub fn explain_test(old: &Value) -> Option<String> {
             withheld.join(", ")
         ),
     };
+    let left_out = match left_out.is_empty() {
+        true => String::new(),
+        false => format!(
+            ". Without an effect on {} and left out: {}",
+            test.protocol.kind(),
+            left_out.join(", ")
+        ),
+    };
     Some(format!(
-        "this is the format of release 0.1.36 and older{fill_in}{}. The same test in the \
-         current format: {new}",
+        "this is the format of {}{fill_in}{}{left_out}. The same test in the current format: \
+         {new}",
+        form.name(),
         gains.appended()
     ))
 }
@@ -277,24 +436,19 @@ fn is_current<T: DeserializeOwned>(json: &Value) -> bool {
     parse::<T>(without_null(json)).is_ok()
 }
 
-/// Whether a field that is `null` has a name that a test does not have. Releases up to
-/// 0.1.36 took `null` for all that can be left out.
-fn has_unknown_null(test: &Value) -> bool {
-    let is_unknown = |field: Value| {
-        let error = serde_json::from_value::<TestConfig>(field).err();
+/// Whether a field that is `null` has a name that a test does not have, or is one that
+/// used to be `null` for HTTP. Releases up to 0.1.36 took `null` for all that can be left
+/// out.
+fn has_null_of_a_release(test: &Value) -> bool {
+    let fields = test.as_object().into_iter().flatten();
+    let mut nulls = fields.filter(|(_, value)| value.is_null());
+    nulls.any(|(name, _)| {
+        if name == "protocol" {
+            return true;
+        }
+        let error = serde_json::from_value::<TestConfig>(json!({ name: null })).err();
         error.is_some_and(|e| e.to_string().contains("unknown field"))
-    };
-    let nulls = |fields: Option<&Value>| {
-        let fields = fields.and_then(Value::as_object).into_iter().flatten();
-        let nulls = fields.filter(|(_, value)| value.is_null());
-        nulls.map(|(name, _)| name.clone()).collect::<Vec<_>>()
-    };
-    let nested = nulls(test.get("connections")).into_iter();
-    let mut nested = nested.map(|name| json!({ "connections": { name: null } }));
-    let mut own = nulls(Some(test))
-        .into_iter()
-        .map(|name| json!({ name: null }));
-    own.any(is_unknown) || nested.any(is_unknown)
+    })
 }
 
 /// Gains and their settings that were left out of a rate.
@@ -548,30 +702,34 @@ fn withhold(test: &mut Value) -> Vec<String> {
         }
     };
     for path in [
-        "/body",
+        "/protocol/body",
         "/plugin/source",
         "/protocol/payload_hex",
         "/protocol/password",
         "/protocol/command",
         "/protocol/args",
-        "/tls_client/client_cert",
-        "/tls_client/client_key",
-        "/tls_client/ca_cert",
+        "/protocol/tls_client/client_cert",
+        "/protocol/tls_client/client_key",
+        "/protocol/tls_client/ca_cert",
     ] {
         replace(&path[1..].replace('/', "."), test.pointer_mut(path));
     }
     // The whole header may be where only its name belongs.
     let is_odd = |name: &&mut Value| name.as_str().is_some_and(|name| !is_token(name));
-    for header in list(test, "headers") {
-        replace("headers", header.get_mut(1));
-        replace("headers", header.get_mut(0).filter(is_odd));
+    let protocol = &mut test["protocol"];
+    for header in list(protocol, "headers") {
+        replace("protocol.headers", header.get_mut(1));
+        replace("protocol.headers", header.get_mut(0).filter(is_odd));
     }
-    for name in list(test, "tracked_response_headers") {
-        replace("tracked_response_headers", Some(name).filter(is_odd));
+    for name in list(protocol, "tracked_response_headers") {
+        replace(
+            "protocol.tracked_response_headers",
+            Some(name).filter(is_odd),
+        );
     }
-    for signal in list(test, "response_signal_headers") {
+    for signal in list(protocol, "response_signal_headers") {
         let name = signal.get_mut("header").filter(is_odd);
-        replace("response_signal_headers.header", name);
+        replace("protocol.response_signal_headers.header", name);
     }
     let mut replace_url = |name: &str, url: Option<&mut Value>| {
         let shown = match url.as_ref().and_then(|url| public_part(url.as_str()?)) {
@@ -601,7 +759,7 @@ fn is_token(name: &str) -> bool {
 }
 
 /// The value at a path, in objects that are made if they are missing.
-fn place<'a>(value: &'a mut Value, path: &str) -> &'a mut Value {
+fn put<'a>(value: &'a mut Value, path: &str) -> &'a mut Value {
     path.split('/').skip(1).fold(value, |value, name| {
         if !value.is_object() {
             *value = Value::Object(Map::new());

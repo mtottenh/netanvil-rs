@@ -121,13 +121,13 @@ fn going_mute(reply: &'static [u8], answers: usize) -> SocketAddr {
 fn a_udp_server_that_loses_requests_gets_less_load() {
     let mut config = latency_limited(format!("udp://{}", lossy_udp()), 400.0);
     config.timeout = Some(Duration::from_secs(300));
-    config.protocol = Some(ProtocolConfig::Udp(UdpProtocolConfig {
+    config.protocol = ProtocolConfig::Udp(UdpProtocolConfig {
         payload: b"hello".to_vec(),
         // More than get lost in a second. Requests that wait for a socket could end
         // without an answer, too, and here none should have to.
         max_sockets: Some(200),
         ..Default::default()
-    }));
+    });
     let result = run_until_halved(config, 400.0, |p| p.packets.given_up >= 50);
     assert_eq!(result.timeouts, 0);
     // A slow machine can make some wait nevertheless.
@@ -139,7 +139,7 @@ fn a_udp_server_that_loses_requests_gets_less_load() {
 /// before its time is up, the speed of the machine decides whether it is sent, so
 /// either side can be to blame.
 fn assert_backs_off_from_silence(mut config: TestConfig) {
-    config.connections.max_connections = Some(5);
+    config.protocol.connections_mut().unwrap().max_connections = Some(5);
     run_until_halved(config, 300.0, |p| p.counts.unanswered >= 200);
 }
 
@@ -147,10 +147,10 @@ fn assert_backs_off_from_silence(mut config: TestConfig) {
 fn a_tcp_server_that_goes_mute_gets_less_load() {
     let addr = going_mute(b"hello", 500);
     let mut config = latency_limited(format!("tcp://{addr}"), 300.0);
-    config.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+    config.protocol = ProtocolConfig::Tcp(TcpProtocolConfig {
         payload: b"hello".to_vec(),
         ..Default::default()
-    }));
+    });
     assert_backs_off_from_silence(config);
 }
 
@@ -177,7 +177,7 @@ fn an_http_server_that_does_not_accept_gets_less_load() {
 
     let mut config = latency_limited(format!("http://{healthy}/"), 50.0);
     config.targets.push(format!("http://{addr}/"));
-    config.connections.connect_timeout = Duration::from_secs(1);
+    config.protocol.http_mut().unwrap().connect_timeout = Duration::from_secs(1);
     let result = run_until_halved(config, 50.0, |p| p.counts.timeouts > 0);
     assert_eq!(result.not_connected, 0);
 }

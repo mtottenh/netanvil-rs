@@ -380,7 +380,7 @@ fn common(node: &Node, here: &Place, on_agents: bool) -> Option<Problem> {
 
 /// The most frequent failure that the target has a part in.
 fn main_failure(figures: &Figures) -> Kind {
-    let of_target = Kind::ALL.into_iter().filter(|kind| kind.is_of_target());
+    let of_target = Kind::ALL.iter().copied().filter(|kind| kind.is_of_target());
     let rate = |kind: &Kind| figures.failed(*kind).map_or(0.0, |failed| failed.per_sec);
     let most = of_target.max_by(|a, b| rate(a).total_cmp(&rate(b)));
     most.unwrap_or(Kind::Rejected)
@@ -672,7 +672,7 @@ impl Seen<'_> {
         let failed = failed.filter(|part| *part > FAILING)?;
         let kind = main_failure(self.figures);
         let of = |kind| self.figures.failed(kind).unwrap_or_default().per_sec;
-        let of_target = Kind::ALL.into_iter().filter(|kind| kind.is_of_target());
+        let of_target = Kind::ALL.iter().copied().filter(|kind| kind.is_of_target());
         let mostly = match of(kind) < 0.99 * of_target.map(of).sum::<f64>() {
             true => ", mostly",
             false => ":",
@@ -1389,7 +1389,7 @@ mod tests {
             per_sec: rejected,
             total: 1,
         };
-        let all = Kind::ALL.map(|kind| match kind {
+        let all = Kind::ALL.iter().map(|&kind| match kind {
             Kind::Rejected => (kind, failed),
             _ => (kind, Failed::default()),
         });
@@ -1398,7 +1398,7 @@ mod tests {
             sent: Some(rate),
             done: Some(rate),
             late: Some(0.0),
-            failed: Some(all.into_iter().collect::<Failures>()),
+            failed: Some(all.collect::<Failures>()),
             ..Default::default()
         }
     }

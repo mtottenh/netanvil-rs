@@ -112,7 +112,7 @@ pub struct TestResult {
     /// a test has not passed.
     pub incomplete: Option<String>,
     /// What went wrong with the control of the rate, and whether somebody held it.
-    /// Becomes part of the notes of the verdict.
+    /// Becomes part of the notes of the verdict, or of the result if there is none.
     pub rate_warnings: Vec<String>,
     /// Client/server saturation assessment over the entire test.
     pub saturation: SaturationInfo,

@@ -259,6 +259,9 @@
     "latency_p99_ms": 3.000319,
     "md5_mismatches": 0,
     "not_connected": 0,
+    "notes": [
+      "somebody held the rate"
+    ],
     "packets": {
       "given_up": 0,
       "loss_ratio": {
@@ -359,6 +362,9 @@
         "1 request got no answer"
       ],
       "passed": false
-    }
+    },
+    "warnings": [
+      "few ports"
+    ]
   }
 }

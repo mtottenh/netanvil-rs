@@ -11,9 +11,9 @@ use netanvil_core::TestResult;
 use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::network;
 use netanvil_types::{
-    ClientSignal, ConnectionConfig, ConnectionPolicy, InFlightCap, Protocol, ProtocolConfig,
-    RateConfig, RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig,
-    UdpProtocolConfig,
+    ClientSignal, ConnectionConfig, ConnectionPolicy, HttpProtocolConfig, InFlightCap, Protocol,
+    ProtocolConfig, RateConfig, RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig,
+    TestConfig, UdpProtocolConfig,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -94,16 +94,18 @@ fn test_with(
         Protocol::Tcp => {
             let options = TcpProtocolConfig {
                 payload: b"ping".to_vec(),
+                connections,
                 ..Default::default()
             };
-            ("tcp", Some(ProtocolConfig::Tcp(options)))
+            ("tcp", ProtocolConfig::Tcp(options))
         }
         Protocol::Redis => {
             let options = RedisProtocolConfig {
                 command: "PING".into(),
+                connections,
                 ..Default::default()
             };
-            ("redis", Some(ProtocolConfig::Redis(options)))
+            ("redis", ProtocolConfig::Redis(options))
         }
         Protocol::Udp => {
             let options = UdpProtocolConfig {
@@ -111,9 +113,15 @@ fn test_with(
                 max_sockets: connections.max_connections,
                 ..Default::default()
             };
-            ("udp", Some(ProtocolConfig::Udp(options)))
+            ("udp", ProtocolConfig::Udp(options))
         }
-        _ => ("http", None),
+        _ => {
+            let options = HttpProtocolConfig {
+                connections,
+                ..Default::default()
+            };
+            ("http", ProtocolConfig::Http(options))
+        }
     };
     let config = TestConfig {
         targets: vec![format!("{scheme}://{server}")],
@@ -122,10 +130,6 @@ fn test_with(
         cores: 1,
         timeout: Some(Duration::from_secs(10)),
         max_in_flight: InFlightCap::Unlimited,
-        connections: match protocol {
-            Protocol::Udp => ConnectionConfig::default(),
-            _ => connections,
-        },
         protocol: options,
         ..Default::default()
     };

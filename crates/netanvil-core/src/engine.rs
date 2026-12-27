@@ -135,7 +135,7 @@ where
     /// Create a new test builder.
     ///
     /// The executor factory receives `Some` counters when
-    /// `config.health_sample_rate > 0`, `None` otherwise. The executor should
+    /// the `health_sample_rate` of the test is above 0, `None` otherwise. The executor should
     /// pass these counters to its connection health observation layer.
     pub fn new(
         config: TestConfig,
@@ -880,7 +880,9 @@ async fn run_worker<E, F>(
     let transformer = (pipeline.transformer_factory)(core_id);
 
     // Shared between executor (writer) and collector (reader).
-    let health_counters = (config.health_sample_rate > 0.0).then(|| HealthCounters {
+    let http = config.protocol.http();
+    let samples_health = http.is_some_and(|http| http.health_sample_rate > 0.0);
+    let health_counters = samples_health.then(|| HealthCounters {
         affinity: Rc::new(CpuAffinityCounters::new()),
         tcp_health: Rc::new(TcpHealthCounters::new()),
     });
@@ -889,13 +891,23 @@ async fn run_worker<E, F>(
     executor.set_in_flight_limit(in_flight_limit);
     let new_collector = || {
         let packet_source = executor.packet_counter_source().unwrap_or_default();
-        let mut collector = HdrMetricsCollector::with_packet_source(
-            config.error_threshold,
-            config.tracked_response_headers.clone(),
-            config.check_md5,
-            config.response_signal_headers.clone(),
-            packet_source,
-        );
+        let mut collector = match http {
+            Some(http) => HdrMetricsCollector::with_packet_source(
+                http.error_threshold,
+                http.tracked_response_headers.clone(),
+                http.check_md5,
+                http.response_signal_headers.clone(),
+                packet_source,
+            ),
+            // They have neither status codes nor headers.
+            None => HdrMetricsCollector::with_packet_source(
+                0,
+                Vec::new(),
+                false,
+                Vec::new(),
+                packet_source,
+            ),
+        };
         // The windows of the metrics are those of the clock of the requests.
         collector.set_clock(netanvil_clock::now);
         if let Some(counters) = &health_counters {
@@ -1121,8 +1133,9 @@ fn prioritize_timer(share: Option<f64>, set_real_time: impl FnOnce() -> bool) ->
 
 /// Apply response signals and termination conditions from the config.
 fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
-    if !config.response_signal_headers.is_empty() {
-        coordinator.set_response_signal_configs(config.response_signal_headers.clone());
+    let http = config.protocol.http();
+    if let Some(http) = http.filter(|http| !http.response_signal_headers.is_empty()) {
+        coordinator.set_response_signal_configs(http.response_signal_headers.clone());
     }
     coordinator.set_drain_timeout(config.effective_drain_timeout());
     if let Some(plugin) = &config.plugin {

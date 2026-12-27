@@ -1486,7 +1486,9 @@ mod tests {
     use netanvil_certs::testing::machine;
     use netanvil_proto::cluster::{PrepareRequest, MAX_WORD_BYTES};
     use netanvil_serve::{Kind, Port};
-    use netanvil_types::{PlannedLoad, RateConfig, RequestBody};
+    use netanvil_types::{
+        HttpProtocolConfig, PlannedLoad, ProtocolConfig, RateConfig, RequestBody,
+    };
     use serde_json::json;
 
     use super::*;
@@ -2036,7 +2038,10 @@ mod tests {
         let open = || TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
         let headers = (0..1000).map(|i| (format!("a{i}"), "b".into())).collect();
         let test = TestConfig {
-            headers,
+            protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                headers,
+                ..Default::default()
+            }),
             ..config()
         };
         let queue = open();
@@ -2139,10 +2144,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
-        let large = TestConfig {
-            body: Some(RequestBody(vec![b'x'; bytes])),
-            ..config()
-        };
+        let mut large = config();
+        large.protocol.http_mut().unwrap().body = Some(RequestBody(vec![b'x'; bytes]));
         let refused = Refused::from(queue.enqueue(large.clone(), &operator("olga")).unwrap_err());
         assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
         // Without a daemon, it is the same.
@@ -2229,7 +2232,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (number, (field, value, _)) in (1..).zip(&cases) {
             let mut test = json!(entry(number, TestStatus::Queued));
-            test["config"][field] = value.clone();
+            let place = match test["config"].get(field) {
+                Some(_) => &mut test["config"],
+                None => &mut test["config"]["protocol"],
+            };
+            place[field] = value.clone();
             // Otherwise, the test would be about something else.
             serde_json::from_value::<TestConfig>(test["config"].clone()).unwrap();
             std::fs::write(

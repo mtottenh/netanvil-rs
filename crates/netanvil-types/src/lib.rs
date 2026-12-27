@@ -22,6 +22,7 @@ pub mod placement;
 pub mod rank;
 pub mod redis_spec;
 pub mod request;
+mod secret;
 pub mod signal;
 pub mod submission;
 pub mod target;
@@ -36,7 +37,7 @@ pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig, DnsMode,
     DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
-    HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
+    HttpProtocolConfig, HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
     MissingSignalBehavior, PluginConfig, PluginLimits, ProtocolConfig, RateChangeLimitsConfig,
     RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
     SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
@@ -73,6 +74,7 @@ pub use request::{
     ClientError, Delays, ExecutionError, ExecutionResult, FastOpen, HttpRequestSpec,
     LatencyEvidence, Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
+pub use secret::Secret;
 pub use signal::{
     read_answer, MetricsSource, SignalName, SignalStore, TooManySignals, MAX_SIGNALS,
     MAX_SIGNAL_BYTES, SIGNAL_LIFETIME,

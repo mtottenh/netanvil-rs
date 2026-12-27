@@ -22,7 +22,7 @@ use netanvil_proto::log::{Level, Log};
 use netanvil_serve::{
     Access, Audit, Caller, ClientTls, Kind, Permission, Port, Refused, ServerTls, Service, Who,
 };
-use netanvil_test_servers::recording;
+use netanvil_test_servers::{json, recording};
 use netanvil_types::{PluginConfig, PluginType, SignalName, TestConfig, HIDDEN};
 use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
@@ -493,7 +493,7 @@ impl Client {
     async fn submit(&self, addr: &str, spec: Value) -> TestId {
         let (status, answer) = self.ask(addr, "POST", "/tests", spec).await;
         assert_eq!(status, 200, "{answer}");
-        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let answer: Value = json::read(&answer).unwrap();
         serde_json::from_value(answer["test"]["id"].clone()).unwrap()
     }
 }
@@ -538,9 +538,12 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
                 format!("http://{}/page?key=word-in-url", target.addr),
                 "http://127.0.0.1:1/",
             ],
-            "method": "POST",
-            "headers": [["x-key", "word-in-header"]],
-            "body": "word-in-body",
+            "protocol": {
+                "type": "Http",
+                "method": "POST",
+                "headers": [["x-key", "word-in-header"]],
+                "body": "word-in-body",
+            },
             "duration": "300s",
             "cores": 1,
             "rate": { "type": "Static", "rps": 20 },
@@ -733,7 +736,7 @@ async fn whoever_watches_a_test_knows_whether_they_may_change_it() {
                 };
                 let (status, answer) = ask("GET", "/live", json!(null)).await;
                 assert_eq!(status, 200, "{answer}");
-                let answer: Answer = serde_json::from_str(&answer).unwrap();
+                let answer: Answer = serde_json::from_value(json::read(&answer).unwrap()).unwrap();
                 assert_eq!(answer.may_change, may_change, "{kind} {name}");
                 let expected = if may_change { 200 } else { 403 };
                 for (method, path, body) in [

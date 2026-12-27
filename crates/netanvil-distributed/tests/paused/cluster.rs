@@ -30,6 +30,7 @@ use netanvil_proto::cluster::{
     TestOutcome, TestReport, TestRequest,
 };
 use netanvil_serve::{ClientTls, Kind, Local, Mark, Name, ShownCertificate};
+use netanvil_test_servers::json;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::task::JoinHandle;
@@ -162,7 +163,8 @@ impl InMemory {
         let path = format!("/cluster/{command}");
         let request = serde_json::to_vec(request).unwrap();
         let body = self.body(addr, Method::POST, &path, Some(request)).await?;
-        serde_json::from_slice(&body)
+        json::read(&body)
+            .and_then(serde_json::from_value)
             .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
     }
 

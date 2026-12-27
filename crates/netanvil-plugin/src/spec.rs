@@ -623,12 +623,28 @@ impl PluginSpec for TcpRequestSpec {
 
     fn defaults(config: TcpProtocolConfig, targets: TargetPicker) -> TcpDefaults {
         let valid = "distribution was validated with the config";
+        // Without `..`, as in the other protocols: a new option is for the requests,
+        // and then plugins need it as well, or for the executor.
+        let TcpProtocolConfig {
+            payload,
+            request_size,
+            response_size,
+            // `build` copies these.
+            mode: _,
+            framing: _,
+            expect_response: _,
+            max_response_bytes: _,
+            latency_us: _,
+            error_rate: _,
+            // For the executor.
+            connections: _,
+        } = &config;
         TcpDefaults {
             targets,
-            request_size: (config.request_size != ValueDistribution::Fixed(0))
-                .then(|| Sampler::new(&config.request_size).expect(valid)),
-            response_size: Sampler::new(&config.response_size).expect(valid),
-            payload: Bytes::from(config.payload.clone()),
+            request_size: (*request_size != ValueDistribution::Fixed(0))
+                .then(|| Sampler::new(request_size).expect(valid)),
+            response_size: Sampler::new(response_size).expect(valid),
+            payload: Bytes::from(payload.clone()),
             config,
             rng: SmallRng::from_entropy(),
         }
@@ -694,10 +710,18 @@ impl PluginSpec for UdpRequestSpec {
     type Defaults = UdpDefaults;
 
     fn defaults(config: UdpProtocolConfig, targets: TargetPicker) -> UdpDefaults {
+        let UdpProtocolConfig {
+            payload,
+            expect_response,
+            // For the executor.
+            matching: _,
+            max_sockets: _,
+            loss_timeout: _,
+        } = config;
         UdpDefaults {
             targets,
-            expect_response: config.expect_response,
-            payload: config.payload.into(),
+            expect_response,
+            payload: payload.into(),
         }
     }
 
@@ -738,13 +762,19 @@ impl PluginSpec for DnsRequestSpec {
     const PROTOCOL: Protocol = Protocol::Dns;
     type Config = DnsProtocolConfig;
     type Output = DnsOutput;
-    type Defaults = (TargetPicker, DnsProtocolConfig);
+    type Defaults = (TargetPicker, DnsQueryType, bool);
 
     fn defaults(config: DnsProtocolConfig, targets: TargetPicker) -> Self::Defaults {
-        (targets, config)
+        let DnsProtocolConfig {
+            query_type,
+            recursion,
+            // A plugin always names the domain.
+            domains: _,
+        } = config;
+        (targets, query_type, recursion)
     }
 
-    fn replace_targets((picker, _): &mut Self::Defaults, targets: Vec<SocketAddr>) {
+    fn replace_targets((picker, ..): &mut Self::Defaults, targets: Vec<SocketAddr>) {
         picker.replace(targets);
     }
 
@@ -768,17 +798,20 @@ impl PluginSpec for DnsRequestSpec {
         })
     }
 
-    fn build(output: DnsOutput, (picker, config): &mut Self::Defaults) -> Result<Self> {
+    fn build(
+        output: DnsOutput,
+        (picker, query_type, recursion): &mut Self::Defaults,
+    ) -> Result<Self> {
         let query_type = match output.query_type {
             Some(name) => DnsQueryType::from_str(&name)
                 .map_err(|e| PluginError::InvalidResponse(e.to_string()))?,
-            None => config.query_type,
+            None => *query_type,
         };
         Ok(DnsRequestSpec {
             server: picker.pick(output.target)?,
             query_name: output.query_name,
             query_type,
-            recursion: output.recursion.unwrap_or(config.recursion),
+            recursion: output.recursion.unwrap_or(*recursion),
             dnssec: output.dnssec,
             txid: 0,
         })
@@ -798,9 +831,16 @@ impl PluginSpec for RedisRequestSpec {
     type Output = RedisOutput;
     type Defaults = TargetPicker;
 
-    /// Authentication and database selection belong to the connection, so the
-    /// executor handles them; a plugin always names its command.
-    fn defaults(_: RedisProtocolConfig, targets: TargetPicker) -> TargetPicker {
+    fn defaults(config: RedisProtocolConfig, targets: TargetPicker) -> TargetPicker {
+        let RedisProtocolConfig {
+            // A plugin always names its command.
+            command: _,
+            args: _,
+            // These belong to the connection, so the executor handles them.
+            password: _,
+            db: _,
+            connections: _,
+        } = config;
         targets
     }
 

@@ -11,8 +11,8 @@ use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording;
 use netanvil_types::{
     ClientError, ConnectionConfig, ConnectionPolicy, CountDistribution, DnsMode, EventRecorder,
-    ExecutionError, ExecutionResult, PluginConfig, PluginType, RateConfig, ResponseSignalConfig,
-    TestConfig, TlsClientConfig,
+    ExecutionError, ExecutionResult, HttpProtocolConfig, PluginConfig, PluginType, ProtocolConfig,
+    RateConfig, ResponseSignalConfig, TestConfig, TlsClientConfig,
 };
 
 fn config(target: impl Into<String>) -> TestConfig {
@@ -80,7 +80,10 @@ fn response_signals_reach_the_controller() {
         aggregation: Default::default(),
     };
     let config = TestConfig {
-        response_signal_headers: vec![signal],
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            response_signal_headers: vec![signal],
+            ..Default::default()
+        }),
         ..config(canned(RESPONSE))
     };
     let hooks = Hooks::new().on_progress(move |update| {
@@ -102,13 +105,19 @@ fn only_what_the_metrics_need_is_captured() {
     };
     assert_eq!(captured(config(&url)), ("".into(), false));
     let tracked = TestConfig {
-        // The second is the same header and must not count twice.
-        tracked_response_headers: vec!["X-Cache".into(), "x-cache".into()],
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            // The second is the same header and must not count twice.
+            tracked_response_headers: vec!["X-Cache".into(), "x-cache".into()],
+            ..Default::default()
+        }),
         ..config(&url)
     };
     assert_eq!(captured(tracked), ("x-cache".into(), false));
     let md5 = TestConfig {
-        check_md5: true,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            check_md5: true,
+            ..Default::default()
+        }),
         ..config(&url)
     };
     assert_eq!(captured(md5), ("content-md5".into(), true));
@@ -154,7 +163,7 @@ fn headers_can_be_set_during_a_test_that_began_without() {
             let _ = tx.send(WorkerCommand::UpdateMetadata(headers));
         });
         let mut config = config(format!("http://{}/", server.addr));
-        config.connections.connection_policy = policy;
+        config.protocol.connections_mut().unwrap().connection_policy = policy;
         config.duration = Duration::from_secs(3);
         run(config, hooks).unwrap();
         let requests = server.distinct();
@@ -168,9 +177,16 @@ fn headers_can_be_set_during_a_test_that_began_without() {
 
 #[test]
 fn connection_options_take_effect() {
-    let with = |target: &str, connections| TestConfig {
-        connections,
+    let with_http = |target: &str, http| TestConfig {
+        protocol: ProtocolConfig::Http(http),
         ..config(target)
+    };
+    let with = |target: &str, connections| {
+        let http = HttpProtocolConfig {
+            connections,
+            ..Default::default()
+        };
+        with_http(target, http)
     };
     let server = recording::http();
     let url = format!("http://{}/", server.addr);
@@ -219,9 +235,9 @@ fn connection_options_take_effect() {
     };
     assert!(sent.iter().filter(is_exhausted).count() > 0, "{sent:?}");
 
-    let sent = results(with(
+    let sent = results(with_http(
         &format!("https://{silent_addr}/"),
-        ConnectionConfig {
+        HttpProtocolConfig {
             connect_timeout: Duration::from_millis(200),
             ..Default::default()
         },
@@ -232,9 +248,9 @@ fn connection_options_take_effect() {
         "{error:?}"
     );
 
-    let sent = results(with(
+    let sent = results(with_http(
         &url,
-        ConnectionConfig {
+        HttpProtocolConfig {
             dns_mode: Some(DnsMode::V6),
             ..Default::default()
         },
@@ -257,8 +273,11 @@ fn unusable_tls_settings_are_rejected_before_the_start() {
     ] {
         let url = |scheme: &&str| format!("{scheme}://127.0.0.1:1/");
         let config = TestConfig {
-            tls_client: Some(bad_ca.clone()),
             targets: targets.iter().map(url).collect(),
+            protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                tls_client: Some(bad_ca.clone()),
+                ..Default::default()
+            }),
             ..config(url(&"http"))
         };
         let error = prepare(config).err().unwrap().to_string();
@@ -271,7 +290,10 @@ fn unusable_tls_settings_are_rejected_before_the_start() {
 #[test]
 fn health_sampling_reports_the_state_of_connections() {
     let config = TestConfig {
-        health_sample_rate: 1.0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            health_sample_rate: 1.0,
+            ..Default::default()
+        }),
         ..config(canned(RESPONSE))
     };
     let result = run(config, Hooks::default()).unwrap();

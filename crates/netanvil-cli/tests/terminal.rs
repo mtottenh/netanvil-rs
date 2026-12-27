@@ -23,6 +23,7 @@ use netanvil_certs::testing::machine;
 use netanvil_certs::LoginDir;
 use netanvil_dashboard::testing::{Screen, Terminal};
 use netanvil_serve::Kind;
+use netanvil_test_servers::json;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_topology::{affinity, Thread};
 use running::Running;
@@ -74,7 +75,7 @@ impl Output {
     /// The one document that has to be there.
     fn json(&self) -> Value {
         let text = self.text();
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text:?}"))
+        json::read(&text).unwrap_or_else(|e| panic!("{e}: {text:?}"))
     }
 }
 

@@ -20,6 +20,7 @@ use crate::reporter::ReportMode;
 pub mod bufpool;
 pub mod cli;
 pub mod dns;
+pub mod json;
 pub mod metrics;
 pub mod model;
 pub mod network;

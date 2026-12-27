@@ -16,7 +16,7 @@ use netanvil_distributed::{
 use netanvil_proto::log::Log;
 use netanvil_proto::watch::{Phase, State};
 use netanvil_serve::{Access, ClientTls, Kind, Port, Service};
-use netanvil_test_servers::recording;
+use netanvil_test_servers::{json, recording};
 use serde_json::{json, Value};
 
 /// A leader that accepts tests but does not run them.
@@ -137,19 +137,19 @@ fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u1
 
 fn get(addr: &str, path: &str) -> (u16, serde_json::Value) {
     let (status, body) = http_request(addr, "GET", path, None);
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let json: serde_json::Value = json::read(&body).unwrap_or_default();
     (status, json)
 }
 
 fn post(addr: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
     let (status, resp) = http_request(addr, "POST", path, Some(body));
-    let json: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+    let json: serde_json::Value = json::read(&resp).unwrap_or_default();
     (status, json)
 }
 
 fn delete(addr: &str, path: &str) -> (u16, serde_json::Value) {
     let (status, body) = http_request(addr, "DELETE", path, None);
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let json: serde_json::Value = json::read(&body).unwrap_or_default();
     (status, json)
 }
 
@@ -250,25 +250,34 @@ fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
     let (addr, _) = start_server();
     let url = "http://me:c2VjcmV0@a/";
     let source = |url: &str| serde_json::json!({"url": url, "field": "load"});
-    for (field, value) in [
-        (
+    let http = |field: &'static str, value: serde_json::Value| {
+        let protocol = serde_json::json!({"type": "Http", field: value});
+        (field, serde_json::json!({ "protocol": protocol }))
+    };
+    let of_test = |field: &'static str, value: serde_json::Value| {
+        (field, serde_json::json!({ field: value }))
+    };
+    for (field, options) in [
+        http(
             "headers",
             serde_json::json!(["Authorization: \"c2VjcmV0\""]),
         ),
-        ("external_metrics", serde_json::json!([url])),
-        ("body", serde_json::json!({"base46": "c2VjcmV0"})),
-        (
+        of_test("external_metrics", serde_json::json!([url])),
+        http("body", serde_json::json!({"base46": "c2VjcmV0"})),
+        http(
             "headers",
             serde_json::json!([["Authorization: c2VjcmV0", ""]]),
         ),
-        ("targets", serde_json::json!(["htps://a/?key=c2VjcmV0"])),
-        ("response_signal_headers", url.into()),
-        ("external_metrics", serde_json::json!({"url": url})),
-        ("external_metrics", source("file:/me:c2VjcmV0@a/")),
-        ("external_metrics", source("me:c2VjcmV0@a/")),
+        of_test("targets", serde_json::json!(["htps://a/?key=c2VjcmV0"])),
+        http("response_signal_headers", url.into()),
+        of_test("external_metrics", serde_json::json!({"url": url})),
+        of_test("external_metrics", source("file:/me:c2VjcmV0@a/")),
+        of_test("external_metrics", source("me:c2VjcmV0@a/")),
     ] {
         let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
-        spec[field] = value;
+        spec.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
         let (status, answer) = post(&addr, "/tests", &spec.to_string());
         assert_eq!(status, 400, "{answer}");
         let error = answer["error"].as_str().unwrap();
@@ -311,7 +320,7 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     assert!(reason.contains("release 0.1.36 and older"), "{error}");
     let mut new: serde_json::Value = serde_json::from_str(new).unwrap();
     assert_eq!(
-        (&new["cores"], &new["error_threshold"]),
+        (&new["cores"], &new["protocol"]["error_threshold"]),
         (&3.into(), &500.into())
     );
     // What was left out has to be filled in, or it would be sent like this.
@@ -320,7 +329,7 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("headers has"), "{error}");
     assert!(state.queue.list().is_empty());
-    new["headers"][0][1] = "c2VjcmV0".into();
+    new["protocol"]["headers"][0][1] = "c2VjcmV0".into();
     let (status, answer) = post(&addr, "/tests", &new.to_string());
     assert_eq!(status, 200, "{answer}");
 
@@ -331,7 +340,7 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     assert_eq!(status, 400);
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("current format: "), "{error}");
-    assert!(error.contains("in headers, targets by"), "{error}");
+    assert!(error.contains("in protocol.headers, targets by"), "{error}");
     assert!(error.len() < 10_000, "{}", error.len());
     long["targets"] = vec!["http://localhost:9999/a"; 20_000].into();
     let (status, answer) = post(&addr, "/tests", &long.to_string());
@@ -637,7 +646,7 @@ fn put_rate_on_non_running_test_returns_409() {
         &format!("/tests/{test_id}/rate"),
         Some(r#"{"rps": 500}"#),
     );
-    let resp: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+    let resp: serde_json::Value = json::read(&resp).unwrap_or_default();
     assert_eq!(status, 409);
     assert_eq!(resp["ok"], false);
 }
@@ -696,7 +705,7 @@ fn put_signal_on_non_running_test_returns_409() {
         &format!("/tests/{test_id}/signal"),
         Some(r#"{"name": "load", "value": 42.0}"#),
     );
-    let resp: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+    let resp: serde_json::Value = json::read(&resp).unwrap_or_default();
     assert_eq!(status, 409);
     assert_eq!(resp["ok"], false);
 }
@@ -1155,7 +1164,7 @@ fn a_result_that_cannot_be_stored_is_still_available() {
     }
 }
 
-/// Of an older release, which had no limits: what is over stays as it was, and a waiting
+/// Of an older version, which had no limits and another format of tests: what is over stays as it was, and a waiting
 /// test says what is wrong with it and does not keep the next one from running.
 #[test]
 fn a_leader_with_new_limits_continues_in_an_old_directory() {
@@ -1164,14 +1173,15 @@ fn a_leader_with_new_limits_continues_in_an_old_directory() {
         std::fs::write(dir.path().join(format!("{id}.json")), test.to_string()).unwrap();
     };
     let long = "x".repeat(300);
-    let mut config: Value = serde_json::from_str(&valid_spec_json()).unwrap();
+    let mut first: Value =
+        serde_json::from_str(include_str!("../src/result_store/format1.json")).unwrap();
+    // With all options, as each leader stores it.
+    let mut config = first["config"].take();
     config["criteria"] = vec!["error-rate < 1"; 1500].into();
     config["tracked_response_headers"] = vec![long.as_str(); 1500].into();
     config["response_signal_headers"] =
         vec![json!({"header": "x", "signal_name": long}); 1500].into();
 
-    let mut first: Value =
-        serde_json::from_str(include_str!("../src/result_store/format1.json")).unwrap();
     first["config"] = config.clone();
     let criterion = first["result"]["verdict"]["criteria"][0].clone();
     first["result"]["verdict"]["criteria"] = vec![criterion; 1500].into();
@@ -1215,7 +1225,7 @@ fn a_leader_with_new_limits_continues_in_an_old_directory() {
         let (status, test) = get(&addr, &format!("/tests/{id}"));
         assert_eq!(status, 200, "{id}");
         assert_eq!(test["config"]["criteria"], config["criteria"], "{id}");
-        let signals = test["config"]["response_signal_headers"].as_array();
+        let signals = test["config"]["protocol"]["response_signal_headers"].as_array();
         assert_eq!(signals.unwrap().len(), 1500, "{id}");
         let (status, answer) = get(&addr, &format!("/tests/{id}/result"));
         assert_eq!(status, 200, "{id}");

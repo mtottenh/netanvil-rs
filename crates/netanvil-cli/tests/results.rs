@@ -16,6 +16,7 @@ use logins::Logins;
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing::machine;
 use netanvil_serve::Kind;
+use netanvil_test_servers::json;
 use netanvil_test_servers::recording::{self, Recording};
 use serde_json::Value;
 
@@ -79,7 +80,7 @@ impl Ended {
 
     /// The one document that has to be on stdout.
     fn json(&self) -> Value {
-        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("{e}: {:?}", self.stdout))
+        json::read(&self.stdout).unwrap_or_else(|e| panic!("{e}: {:?}", self.stdout))
     }
 }
 
@@ -210,7 +211,7 @@ fn test_and_leader_have_results_of_the_same_form() {
     for (path, kind) in test {
         // Whether anything was sampled is chance.
         let is_sampled = only(path, &unknown_of_all);
-        let is_same = |other: Option<&&str>| other == Some(&kind) || is_sampled && other.is_some();
+        let is_same = |other: Option<&&str>| other == Some(kind) || is_sampled && other.is_some();
         assert!(is_same(leader.get(path)), "{path} of the leader");
         if !path.starts_with(".verdict") && !only(path, &[".format_version", ""]) {
             assert!(is_same(of_agent.get(path.as_str())), "{path} of an agent");
@@ -1963,7 +1964,7 @@ fn a_plugin_cannot_forge_lines_of_a_log_or_control_a_terminal() {
     }
     // Here the error is for people, who also want to see where the plugin was.
     let ended = run(&format!("test {test} --plugin {never}"));
-    let shown = "boom \\u{1b}[31mX\nFORGED\nstack traceback:";
+    let shown = "boom \\u{1b}[31mX\nFORGED\nstack traceback:\n    [C]: ";
     assert!(ended.stderr.contains(shown), "{}", ended.stderr);
     assert!(!ended.stderr.contains('\x1b'), "{}", ended.stderr);
     // A leader has words of its own as well.

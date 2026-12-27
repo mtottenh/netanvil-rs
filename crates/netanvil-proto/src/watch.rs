@@ -16,9 +16,9 @@ use netanvil_types::config::{ConstraintConfig, InternalMetric, MetricRef, Signal
 use netanvil_types::target::without_secrets;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    BeforePause, ClientSignal, ConnectionUse, ControllerType, ControllerView, Counts, HttpVersion,
-    MetricsSummary, Protocol, ProtocolConfig, RateConfig, SaturationInfo, SchedulerConfig,
-    ServerSignal, TcpTestMode, TestConfig, UdpMatching, Waited,
+    BeforePause, ClientSignal, ConnectionUse, ControllerType, ControllerView, Counts, FailureKind,
+    HttpVersion, MetricsSummary, Protocol, ProtocolConfig, RateConfig, SaturationInfo,
+    SchedulerConfig, ServerSignal, TcpTestMode, TestConfig, UdpMatching, Waited,
 };
 use serde::{Deserialize, Serialize};
 
@@ -132,18 +132,18 @@ pub enum Needs {
 impl Needs {
     pub fn of(config: &TestConfig) -> Self {
         match &config.protocol {
-            None => match config.http_version {
+            ProtocolConfig::Http(http) => match http.http_version {
                 HttpVersion::Http1 => Self::Connection,
                 HttpVersion::Http2 | HttpVersion::Http2c => Self::Stream,
                 HttpVersion::Auto => Self::Unknown,
             },
-            Some(ProtocolConfig::Tcp(_) | ProtocolConfig::Redis(_)) => Self::Connection,
+            ProtocolConfig::Tcp(_) | ProtocolConfig::Redis(_) => Self::Connection,
             // Without a reply, or with a number in it, one socket is enough for all.
-            Some(ProtocolConfig::Udp(udp)) => match udp.expect_response {
-                true if udp.matching == UdpMatching::Raw => Self::UdpSocket,
-                _ => Self::Nothing,
+            ProtocolConfig::Udp(udp) => match (udp.expect_response, udp.matching) {
+                (true, UdpMatching::Raw) => Self::UdpSocket,
+                (true, UdpMatching::Sequenced) | (false, _) => Self::Nothing,
             },
-            Some(ProtocolConfig::Dns(_)) => Self::DnsSocket,
+            ProtocolConfig::Dns(_) => Self::DnsSocket,
         }
     }
 }
@@ -151,12 +151,12 @@ impl Needs {
 /// Whether a request is done when it is written, because nothing comes back.
 fn gets_no_answers(config: &TestConfig) -> bool {
     match &config.protocol {
-        Some(ProtocolConfig::Udp(udp)) => !udp.expect_response,
-        Some(ProtocolConfig::Tcp(tcp)) => {
+        ProtocolConfig::Udp(udp) => !udp.expect_response,
+        ProtocolConfig::Tcp(tcp) => {
             let is_exchange = matches!(tcp.mode, TcpTestMode::RR | TcpTestMode::CRR);
             !tcp.awaits_replies() || is_exchange && tcp.response_size.is_zero()
         }
-        _ => false,
+        ProtocolConfig::Http(_) | ProtocolConfig::Dns(_) | ProtocolConfig::Redis(_) => false,
     }
 }
 
@@ -281,44 +281,47 @@ pub struct Delays {
     pub longest: f64,
 }
 
-/// What became of a request without success.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    /// The target answered with an error.
-    Rejected,
-    TimedOut,
-    NoConnection,
-    /// The exchange with the target failed half way.
-    Broken,
-    /// It failed in the client.
-    FailedHere,
-    /// Not sent, because the worker was too far behind to take it.
-    Dropped,
-    /// Not sent, because too many others were not answered yet.
-    NotSent,
-    /// The generator made no request.
-    NotGenerated,
+netanvil_types::kinds! {
+    /// What became of a request without success.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Kind {
+        /// The target answered with an error.
+        Rejected,
+        TimedOut,
+        NoConnection,
+        /// The exchange with the target failed half way.
+        Broken,
+        /// It failed in the client.
+        FailedHere,
+        /// Not sent, because the worker was too far behind to take it.
+        Dropped,
+        /// Not sent, because too many others were not answered yet.
+        NotSent,
+        /// The generator made no request.
+        NotGenerated,
+    }
 }
 
 impl Kind {
-    pub const ALL: [Self; 8] = [
-        Self::Rejected,
-        Self::TimedOut,
-        Self::NoConnection,
-        Self::Broken,
-        Self::FailedHere,
-        Self::Dropped,
-        Self::NotSent,
-        Self::NotGenerated,
-    ];
+    /// Where the errors of the result are shown.
+    fn of(failure: FailureKind) -> Self {
+        match failure {
+            FailureKind::Rejected => Self::Rejected,
+            FailureKind::NotConnected => Self::NoConnection,
+            FailureKind::TimedOut => Self::TimedOut,
+            FailureKind::Broken => Self::Broken,
+            FailureKind::ClientError => Self::FailedHere,
+            FailureKind::GeneratorError => Self::NotGenerated,
+        }
+    }
 
     /// Whether the target has a part in it.
     pub fn is_of_target(self) -> bool {
-        matches!(
-            self,
-            Self::Rejected | Self::TimedOut | Self::NoConnection | Self::Broken
-        )
+        match self {
+            Self::Rejected | Self::TimedOut | Self::NoConnection | Self::Broken => true,
+            Self::FailedHere | Self::Dropped | Self::NotSent | Self::NotGenerated => false,
+        }
     }
 }
 
@@ -614,7 +617,7 @@ impl InFlight {
 /// How many targets there are, `None` if a plugin decides. Those that are the same but for what
 /// follows the host share their connections.
 fn number_of_targets(config: &TestConfig) -> Option<usize> {
-    let is_http = config.protocol_kind() == Protocol::Http;
+    let is_http = config.protocol.kind() == Protocol::Http;
     let targets = config.targets.iter().map(|t| origin_of(t, is_http));
     let targets = targets.collect::<BTreeSet<_>>().len();
     config.plugin.is_none().then_some(targets)
@@ -697,17 +700,23 @@ fn busy_connections(
 }
 
 fn failures(secs: f64, counts: &Counts, dropped: u64, totals: Option<(&Counts, u64)>) -> Failures {
-    let of = |counts: &Counts, dropped: u64, kind| match kind {
-        Kind::Rejected => counts.rejected,
-        Kind::TimedOut => counts.timeouts,
-        Kind::NoConnection => counts.not_connected,
-        Kind::Broken => counts.broken(),
-        Kind::FailedHere => counts.client_errors,
-        Kind::Dropped => dropped,
-        Kind::NotSent => counts.in_flight_drops,
-        Kind::NotGenerated => counts.generator_errors,
+    let of = |counts: &Counts, dropped: u64, kind| {
+        let failed = FailureKind::ALL.iter().filter(|f| Kind::of(**f) == kind);
+        let failed: u64 = failed.map(|failure| failure.count(counts)).sum();
+        // These are no failures of a request in the result.
+        let not_sent = match kind {
+            Kind::Dropped => dropped,
+            Kind::NotSent => counts.in_flight_drops,
+            Kind::Rejected
+            | Kind::TimedOut
+            | Kind::NoConnection
+            | Kind::Broken
+            | Kind::FailedHere
+            | Kind::NotGenerated => 0,
+        };
+        failed + not_sent
     };
-    let all = Kind::ALL.into_iter().map(|kind| {
+    let all = Kind::ALL.iter().copied().map(|kind| {
         let failed = Failed {
             per_sec: rounded(of(counts, dropped, kind) as f64 / secs),
             total: totals.map_or(0, |(totals, dropped)| of(totals, dropped, kind)),
@@ -830,7 +839,7 @@ impl Figures {
     /// others have done, of what all were asked for.
     pub fn sum(parts: &[&Self], response: Quantiles, service: Quantiles) -> Self {
         let known: Vec<_> = parts.iter().filter(|part| part.done.is_some()).collect();
-        let failed = Kind::ALL.into_iter().map(|kind| {
+        let failed = Kind::ALL.iter().copied().map(|kind| {
             let parts = parts.iter().filter_map(|part| part.failed(kind));
             let failed = parts.fold(Failed::default(), |sum, part| Failed {
                 per_sec: sum.per_sec + part.per_sec,
@@ -940,7 +949,7 @@ impl Figures {
     pub fn failed_by_target(&self) -> Option<f64> {
         let done = self.done.filter(|done| *done > 0.0)?;
         let failed = self.failed.as_ref()?;
-        let of_target = Kind::ALL.into_iter().filter(|kind| kind.is_of_target());
+        let of_target = Kind::ALL.iter().copied().filter(|kind| kind.is_of_target());
         Some(of_target.map(|kind| failed.of(kind).per_sec).sum::<f64>() / done)
     }
 
@@ -955,7 +964,7 @@ impl Figures {
     pub fn unanswered_part(&self) -> Option<f64> {
         let (failed, unanswered) = (self.failed.as_ref()?, self.unanswered?);
         let is_done = |kind: &Kind| kind.is_of_target() || *kind == Kind::FailedHere;
-        let failures = Kind::ALL.into_iter().filter(is_done);
+        let failures = Kind::ALL.iter().copied().filter(is_done);
         let failures: f64 = failures.map(|kind| failed.of(kind).per_sec).sum();
         let all = (self.done? - failures).max(0.0) + unanswered;
         (all > 0.0).then(|| unanswered / all)
@@ -1251,12 +1260,12 @@ impl About {
             [only] => target(only),
             [first, others @ ..] => format!("{} and {} more", target(first), others.len()),
         };
-        let protocol = config.protocol_kind();
-        let requests = match (&config.plugin, protocol) {
-            (Some(plugin), Protocol::Http) => format!("{} plugin", plugin.plugin_type),
-            (Some(plugin), _) => format!("{protocol}, {} plugin", plugin.plugin_type),
-            (None, Protocol::Http) => config.method.clone(),
-            (None, _) => protocol.to_string(),
+        let protocol = config.protocol.kind();
+        let requests = match (&config.plugin, config.protocol.http()) {
+            (Some(plugin), Some(_)) => format!("{} plugin", plugin.plugin_type),
+            (Some(plugin), None) => format!("{protocol}, {} plugin", plugin.plugin_type),
+            (None, Some(http)) => http.method.clone(),
+            (None, None) => protocol.to_string(),
         };
         let (name, what) = match name {
             Some(name) => (name, format!("{requests} {targets}")),
@@ -1475,12 +1484,46 @@ fn describe(metric: &MetricRef) -> (String, &'static str, f64) {
 mod tests {
     use super::*;
     use netanvil_types::{
-        PluginConfig, PluginType, TcpProtocolConfig, UdpProtocolConfig, ValueDistribution,
+        HttpProtocolConfig, PluginConfig, PluginType, TcpProtocolConfig, UdpProtocolConfig,
+        ValueDistribution,
     };
     use serde_json::json;
 
     fn seconds(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn every_failure_is_shown_as_what_it_is() {
+        let counts = |factor: u64| Counts {
+            requests: 100 * factor,
+            // 5 more than all that is known.
+            errors: 15 * factor,
+            rejected: factor,
+            not_connected: 2 * factor,
+            timeouts: 3 * factor,
+            client_errors: 4 * factor,
+            in_flight_drops: 6 * factor,
+            generator_errors: 7 * factor,
+            ..Default::default()
+        };
+        let (window, total) = (counts(1), counts(10));
+        let shown = failures(1.0, &window, 8, Some((&total, 80)));
+        let expected = [
+            (Kind::Rejected, 1),
+            (Kind::TimedOut, 3),
+            (Kind::NoConnection, 2),
+            (Kind::Broken, 5),
+            (Kind::FailedHere, 4),
+            (Kind::Dropped, 8),
+            (Kind::NotSent, 6),
+            (Kind::NotGenerated, 7),
+        ];
+        let expected = expected.map(|(kind, n)| {
+            let (per_sec, total) = (n as f64, 10 * n);
+            (kind, Failed { per_sec, total })
+        });
+        assert_eq!(shown, expected.into_iter().collect());
     }
 
     /// So many requests, and so many connections, of which some wait for one.
@@ -1826,7 +1869,7 @@ mod tests {
             assert!(several(&[one[0], other], |_| ()), "{other}");
         }
         let tcp = |config: &mut TestConfig| {
-            config.protocol = Some(ProtocolConfig::Tcp(Default::default()));
+            config.protocol = ProtocolConfig::Tcp(Default::default());
         };
         assert!(!several(&["tcp://a:1", "a:1"], tcp));
         // A plugin can send to any target.
@@ -1841,7 +1884,7 @@ mod tests {
 
     fn of_protocol(protocol: ProtocolConfig) -> TestConfig {
         TestConfig {
-            protocol: Some(protocol),
+            protocol,
             ..Default::default()
         }
     }
@@ -1862,9 +1905,11 @@ mod tests {
     fn the_kind_of_a_test_says_what_can_be_known() {
         let about = |config: &TestConfig| About::new(config, None, false);
         let needs = |config: &TestConfig| about(config).needs;
-        let http = |http_version| TestConfig {
-            http_version,
-            ..Default::default()
+        let http = |http_version| {
+            of_protocol(ProtocolConfig::Http(HttpProtocolConfig {
+                http_version,
+                ..Default::default()
+            }))
         };
         assert_eq!(needs(&http(HttpVersion::Http1)), Needs::Connection);
         assert_eq!(needs(&http(HttpVersion::Http2)), Needs::Stream);

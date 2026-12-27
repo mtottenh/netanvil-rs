@@ -31,7 +31,10 @@ use std::time::Duration;
 
 use netanvil_core::GenericTestBuilder;
 use netanvil_http::{transformer_factory, HttpExecutor};
-use netanvil_types::{HttpRequestSpec, RateConfig, RequestContext, RequestGenerator, TestConfig};
+use netanvil_types::{
+    HttpProtocolConfig, HttpRequestSpec, ProtocolConfig, RateConfig, RequestContext,
+    RequestGenerator, TestConfig,
+};
 
 // ---------------------------------------------------------------------------
 // Custom generator: simulates an API client making varied POST requests
@@ -132,11 +135,14 @@ fn main() {
         .unwrap_or_else(|| "http://localhost:8080/post".into());
 
     let config = TestConfig {
-        targets: vec![target_url.clone()],
-        method: "POST".into(), // default method (overridden by generator)
+        targets: vec![target_url.clone()], // default method (overridden by generator)
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 500.0 },
         cores: 2,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            method: "POST".into(),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -150,7 +156,7 @@ fn main() {
 
     // The generator factory is called once per core. Each core gets its own
     // ApiWorkloadGenerator with a disjoint user ID range.
-    let transformers = transformer_factory(config.headers.clone());
+    let transformers = transformer_factory(config.protocol.http().unwrap().headers.clone());
     let result = GenericTestBuilder::new(
         config,
         // Executor factory: one HTTP client per core

@@ -5,7 +5,8 @@ use netanvil_tcp::{
     SimpleTcpGenerator, TcpExecutor, TcpFraming, TcpNoopTransformer, TcpRequestSpec, TcpTestMode,
 };
 use netanvil_types::{
-    ConnectionPolicy, RateConfig, RequestGenerator, RequestTransformer, TestConfig,
+    ConnectionPolicy, HttpProtocolConfig, ProtocolConfig, RateConfig, RequestGenerator,
+    RequestTransformer, TestConfig,
 };
 
 #[test]
@@ -19,7 +20,10 @@ fn test_tcp_echo_raw() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -60,7 +64,10 @@ fn test_tcp_echo_delimiter() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -101,7 +108,10 @@ fn test_tcp_fire_and_forget() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -137,7 +147,10 @@ fn test_tcp_connection_refused() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 10.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -176,7 +189,10 @@ fn test_tcp_rr_mode() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -225,7 +241,10 @@ fn test_tcp_sink_mode() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -269,7 +288,10 @@ fn test_tcp_source_mode() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -321,7 +343,10 @@ fn test_tcp_pool_connection_reuse() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 200.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::HeaderName;
-use netanvil_types::config::{ConnectionConfig, DnsMode, HttpVersion, TlsClientConfig};
+use netanvil_types::config::{DnsMode, HttpProtocolConfig, HttpVersion, TlsClientConfig};
 use netanvil_types::{ConnectionPolicy, Protocol};
 
 use crate::connect::{load_tls, TlsSetup};
@@ -46,7 +46,7 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             request_timeout: Protocol::Http.facts().default_request_timeout,
-            connect_timeout: ConnectionConfig::default().connect_timeout,
+            connect_timeout: HttpProtocolConfig::default().connect_timeout,
             max_connections: 0,
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: None,

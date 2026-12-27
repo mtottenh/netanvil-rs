@@ -76,28 +76,37 @@ pub fn build_rate_controller(
     rate.validate()?;
     timing.check()?;
 
-    let RateConfig::Adaptive {
-        bounds,
-        warmup,
-        initial_rps,
-        constraints,
-        increase,
-        cooldown,
-        floor,
-        rate_change_limits,
-    } = rate
-    else {
-        return Ok(match rate {
+    let (bounds, warmup, initial_rps, constraints, increase, cooldown, floor, rate_change_limits) =
+        match rate {
+            RateConfig::Static { rps } => {
+                tracing::info!(rps, "rate controller: static");
+                return Ok(Box::new(StaticRateController::new(*rps)));
+            }
             RateConfig::Step { steps } => {
                 tracing::info!(num_steps = steps.len(), "rate controller: step");
-                Box::new(StepRateController::new(steps.clone(), start_time, clock)?)
+                let controller = StepRateController::new(steps.clone(), start_time, clock)?;
+                return Ok(Box::new(controller));
             }
-            _ => {
-                tracing::info!(rps = rate.initial_rps(), "rate controller: static");
-                Box::new(StaticRateController::new(rate.initial_rps()))
-            }
-        });
-    };
+            RateConfig::Adaptive {
+                bounds,
+                warmup,
+                initial_rps,
+                constraints,
+                increase,
+                cooldown,
+                floor,
+                rate_change_limits,
+            } => (
+                bounds,
+                warmup,
+                initial_rps,
+                constraints,
+                increase,
+                cooldown,
+                floor,
+                rate_change_limits,
+            ),
+        };
 
     tracing::info!(
         initial_rps = rate.initial_rps(),

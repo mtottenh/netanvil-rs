@@ -7,6 +7,7 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_serve::{ClientTls, Kind};
+use netanvil_test_servers::json;
 use netanvil_types::{PluginConfig, PluginLimits, PluginType, RateConfig, TestConfig};
 use serde_json::Value;
 
@@ -52,7 +53,7 @@ impl Agent {
 
     fn get(&self, path: &str) -> Value {
         let reply = self.client.get(format!("{}{path}", self.url)).send();
-        reply.unwrap().json().unwrap()
+        json::read(reply.unwrap().text().unwrap()).unwrap()
     }
 
     fn config(script: &str) -> TestConfig {
@@ -84,7 +85,7 @@ impl Agent {
         let request = self.client.post(format!("{}/test/start", self.url));
         let reply = request.json(config).send().unwrap();
         let status = reply.status().as_u16();
-        let body: Value = reply.json().unwrap();
+        let body: Value = json::read(reply.text().unwrap()).unwrap();
         (status, body["error"].as_str().unwrap_or("").into())
     }
 
@@ -103,7 +104,7 @@ impl Agent {
             config,
         };
         let post = self.client.post(format!("{}/cluster/prepare", self.url));
-        post.json(&request).send().unwrap().json().unwrap()
+        json::read(post.json(&request).send().unwrap().text().unwrap()).unwrap()
     }
 
     fn stop(&self) {

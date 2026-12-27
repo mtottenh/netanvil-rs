@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::counts::Counts;
+use crate::kinds;
 use crate::parse::ParseError;
 use crate::rank::Waited;
 
@@ -58,53 +59,56 @@ pub enum ResultMetric {
     Counted(Counted),
 }
 
-/// The metrics that have a fixed name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Counted {
-    /// Percent of the requests that were due and not dropped: see
-    /// `FailedRequests`.
-    ErrorRate,
-    /// Completed requests per second.
-    Rps,
-    Requests,
-    SuccessfulRequests,
-    /// Every kind of failure, including requests that were abandoned or could
-    /// not be generated.
-    FailedRequests,
-    Timeouts,
-    /// Not sent because too many requests were in flight.
-    DroppedRequests,
-    /// Without an outcome at the end of the test.
-    AbandonedRequests,
-    GeneratorErrors,
-    /// Mbps.
-    ThroughputSend,
-    ThroughputRecv,
+kinds! {
+    /// The metrics that have a fixed name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Counted {
+        /// Percent of the requests that were due and not dropped: see
+        /// `FailedRequests`.
+        ErrorRate,
+        /// Completed requests per second.
+        Rps,
+        Requests,
+        SuccessfulRequests,
+        /// Every kind of failure, including requests that were abandoned or could
+        /// not be generated.
+        FailedRequests,
+        Timeouts,
+        /// Not sent because too many requests were in flight.
+        DroppedRequests,
+        /// Without an outcome at the end of the test.
+        AbandonedRequests,
+        GeneratorErrors,
+        /// Mbps.
+        ThroughputSend,
+        ThroughputRecv,
+    }
 }
 
-const NAMES: [(&str, Counted); 11] = [
-    ("error-rate", Counted::ErrorRate),
-    ("rps", Counted::Rps),
-    ("requests", Counted::Requests),
-    ("successful-requests", Counted::SuccessfulRequests),
-    ("failed-requests", Counted::FailedRequests),
-    ("timeouts", Counted::Timeouts),
-    ("dropped-requests", Counted::DroppedRequests),
-    ("abandoned-requests", Counted::AbandonedRequests),
-    ("generator-errors", Counted::GeneratorErrors),
-    ("throughput-send", Counted::ThroughputSend),
-    ("throughput-recv", Counted::ThroughputRecv),
-];
+impl Counted {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ErrorRate => "error-rate",
+            Self::Rps => "rps",
+            Self::Requests => "requests",
+            Self::SuccessfulRequests => "successful-requests",
+            Self::FailedRequests => "failed-requests",
+            Self::Timeouts => "timeouts",
+            Self::DroppedRequests => "dropped-requests",
+            Self::AbandonedRequests => "abandoned-requests",
+            Self::GeneratorErrors => "generator-errors",
+            Self::ThroughputSend => "throughput-send",
+            Self::ThroughputRecv => "throughput-recv",
+        }
+    }
+}
 
 impl std::fmt::Display for ResultMetric {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Latency(p) => write!(f, "latency-p{p}"),
             Self::ServiceTime(p) => write!(f, "service-time-p{p}"),
-            Self::Counted(counted) => {
-                let name = NAMES.iter().find(|(_, c)| c == counted);
-                f.write_str(name.expect("all have a name").0)
-            }
+            Self::Counted(counted) => f.write_str(counted.name()),
         }
     }
 }
@@ -113,7 +117,7 @@ impl FromStr for ResultMetric {
     type Err = ParseError;
 
     fn from_str(s: &str) -> Result<Self, ParseError> {
-        if let Some((_, counted)) = NAMES.iter().find(|(name, _)| *name == s) {
+        if let Some(counted) = Counted::ALL.iter().find(|c| c.name() == s) {
             return Ok(Self::Counted(*counted));
         }
         let percentile = |prefix: &str| {
@@ -126,10 +130,11 @@ impl FromStr for ResultMetric {
         if let Some(p) = percentile("service-time-p") {
             return Ok(Self::ServiceTime(p));
         }
+        let names: Vec<_> = Counted::ALL.iter().map(|c| c.name()).collect();
         Err(ParseError(format!(
             "unknown metric '{s}' (use {}, latency-pN or service-time-pN with a percentile N \
              such as 99 or 99.9)",
-            NAMES.map(|(name, _)| name).join(", ")
+            names.join(", ")
         )))
     }
 }
@@ -567,7 +572,7 @@ mod tests {
         // Another 7 got no answer. So half of 97 is the 49th.
         let rate = 2300.0 / 113.0;
         let values = [rate, 10.0, 100.0, 90.0, 23.0, 1.0, 3.0, 4.0, 6.0, 8.0, 16.0];
-        let all = NAMES.iter().map(|(name, _)| *name).zip(values);
+        let all = Counted::ALL.iter().map(|c| c.name()).zip(values);
         for (name, value) in
             all.chain([("latency-p90.5", 97.777778), ("service-time-p50", 5.444444)])
         {

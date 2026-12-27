@@ -28,10 +28,10 @@ in the [archive](archive/README.md).
   - [x] A record of who did what, and clients that may only change their own tests
   - [x] Warnings before a certificate ends, and taking one back
   - [x] Login at a leader with an SSH key, for a certificate that lasts hours
-- [ ] One place for every rule and list
+- [x] One place for every rule and list
   - [x] Crates and their dependencies, protocols, plugin languages, control handlers, limits and defaults
   - [x] One form of a test for the command line, the leader and agents
-  - [ ] HTTP options in a section of their own, like those of the other protocols
+  - [x] HTTP options in a section of their own, like those of the other protocols
   - [x] API documentation from the routes
 - [x] One format of results for `test` and `leader`, in JSON and Prometheus
 - [x] Bodies of requests that are shared, not copied

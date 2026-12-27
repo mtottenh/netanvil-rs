@@ -37,6 +37,10 @@ pub fn document(r: &TestResult, error: Option<String>, verdict: Option<Verdict>)
     ResultDocument {
         error: error.or_else(|| r.incomplete.clone()),
         figures: Figures::of_node(&node_result(r), r.warnings.clone()),
+        notes: match verdict {
+            Some(_) => Vec::new(),
+            None => r.rate_warnings.clone(),
+        },
         verdict,
         ..Default::default()
     }

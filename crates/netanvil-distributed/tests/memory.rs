@@ -176,6 +176,12 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         let rate = r#""rate": {"type": "Static", "rps": 1.0}"#;
         test(format!(r#"{rate}, "{field}": [{items}]"#))
     };
+    let of_http = |field: &str, value: &str| {
+        let rate = r#""rate": {"type": "Static", "rps": 1.0}"#;
+        test(format!(
+            r#"{rate}, "protocol": {{"type": "Http", "{field}": {value}}}"#
+        ))
+    };
     let rate = |kind: &str, field: &str, items: String| {
         test(format!(
             r#""rate": {{"type": "{kind}", "{field}": [{items}]}}"#
@@ -208,7 +214,10 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         ),
         (
             "headers",
-            with("headers", list(r#"["a","b"]"#, VALUES / 3)),
+            of_http(
+                "headers",
+                &format!("[{}]", list(r#"["a","b"]"#, VALUES / 3)),
+            ),
             "400",
         ),
     ] {
@@ -255,10 +264,7 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
 
     // Whatever there is to look at, and whoever leaves it unread. The system takes up to
     // 4 MB of each answer, so there have to be larger ones.
-    let large = with("x", "0".into()).replace(
-        r#""x": [0]"#,
-        &format!(r#""body": "{}""#, "x".repeat(6 << 20)),
-    );
+    let large = of_http("body", &format!(r#""{}""#, "x".repeat(6 << 20)));
     let answer = submit(&addr, &*ann, &large);
     let (_, id) = answer.split_once(r#""id":""#).expect(&answer);
     let large = id.split('"').next().unwrap();

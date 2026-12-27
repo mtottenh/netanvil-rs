@@ -65,9 +65,12 @@ pub struct Possible {
 
 impl Possible {
     pub fn of(test: &TestConfig) -> Self {
-        let signals = test.response_signal_headers.iter();
+        // Only the agents that send HTTP requests have any.
+        let http = || test.protocol.http().into_iter();
+        let headers = http().flat_map(|http| &http.tracked_response_headers);
+        let signals = http().flat_map(|http| &http.response_signal_headers);
         Self {
-            headers: test.tracked_response_headers.iter().cloned().collect(),
+            headers: headers.cloned().collect(),
             signals: signals.map(|s| s.signal_name().to_string()).collect(),
         }
     }
@@ -567,7 +570,9 @@ fn check_not_less(result: &NodeResult, reported: Option<&WindowReport>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use netanvil_types::{ClientSignal, FailureKind, HeaderValues, ServerSignal};
+    use netanvil_types::{
+        ClientSignal, FailureKind, HeaderValues, HttpProtocolConfig, ProtocolConfig, ServerSignal,
+    };
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
 
@@ -739,8 +744,12 @@ mod tests {
 
     fn possible() -> Possible {
         Possible::of(&TestConfig {
-            tracked_response_headers: vec!["x-cache".into()],
-            response_signal_headers: serde_json::from_value(json!([{"header": "load"}])).unwrap(),
+            protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                tracked_response_headers: vec!["x-cache".into()],
+                response_signal_headers: serde_json::from_value(json!([{"header": "load"}]))
+                    .unwrap(),
+                ..Default::default()
+            }),
             ..Default::default()
         })
     }

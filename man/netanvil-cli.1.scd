@@ -112,6 +112,11 @@ measurements there are:
 	of them, and _notes_ explain those that were never sent, and say if
 	somebody held the rate. Missing if there is no result.
 
+*notes*
+	What went wrong with the control of the rate, and whether somebody held it, in
+	the result of an agent that was asked for a test itself. Such a result has no
+	_verdict_, whose _notes_ would say it. Missing if there is nothing to say.
+
 *error*
 	Why the test could not be started, or why the result is not complete.
 	Missing if there is no such problem.

@@ -59,7 +59,8 @@ says where you are.
 	the program in front of you, if the leader is another one. */* searches: each word
 	has to occur in a line, and *!word* must not. *e*, *w*, *i* and *d* choose the
 	least level. Lines that come at the same time and differ only in their numbers
-	are in one, until *f* unfolds them.
+	are in one, until *f* unfolds them. If the leader says the same about several
+	agents, that line has their number instead of a name.
 
 # WORDS AND SIGNS
 

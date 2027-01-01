@@ -268,6 +268,13 @@ impl Model {
         }
     }
 
+    /// Those of the agents.
+    pub fn names(&self) -> Vec<&str> {
+        let nodes = self.history.back().filter(|_| self.about.on_agents);
+        let nodes = nodes.into_iter().flat_map(|last| &last.now.nodes);
+        nodes.map(|node| &*node.name).collect()
+    }
+
     /// The time of the test, `None` before it begins to send.
     pub fn time(&self, now: Instant) -> Option<Secs> {
         self.has_begun.then(|| seconds(self.zero, now))

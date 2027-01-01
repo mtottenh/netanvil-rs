@@ -1344,6 +1344,44 @@ fn hostile_text_stays_text() {
     assert!(seen.contains("北 京 北 京"), "{seen}");
 }
 
+/// One name would look as if the others had no trouble, or as if it was always the same.
+#[test]
+fn a_line_about_several_agents_does_not_name_one_of_them() {
+    let mut app = app("fine");
+    let mut say = |text: &str| {
+        let line = Line {
+            number: 1,
+            age_ms: 0,
+            level: Level::Error,
+            node: None,
+            thread: None,
+            text: text.into(),
+        };
+        app.model.write(line, app.clock);
+    };
+    say("lg-01: a request failed: 1");
+    say("lg-02: a request failed: 2");
+    say("lg-02: a request failed: 3");
+    say("lg-03: no answer for 5s");
+    say("lg-03: no answer for 6s");
+    // Nobody has this name.
+    say("a request failed: 4");
+    keys(&mut app, "6");
+    let folded = text(&draw(&mut app, 100, 30));
+    for (row, times) in [
+        ("  2 agents: a request failed: 1 ×3", 1),
+        ("  lg-03: no answer for 5s ×2", 1),
+        ("  a request failed: 4", 1),
+    ] {
+        assert_eq!(folded.matches(row).count(), times, "{row}\n{folded}");
+    }
+    keys(&mut app, "f");
+    let all = text(&draw(&mut app, 100, 30));
+    for row in ["lg-01: a request failed: 1", "lg-02: a request failed: 3"] {
+        assert!(all.contains(row), "{row}\n{all}");
+    }
+}
+
 /// Both can have trouble with a certificate, and not on the same machine.
 #[test]
 fn the_log_tells_whoever_watches_from_the_leader() {

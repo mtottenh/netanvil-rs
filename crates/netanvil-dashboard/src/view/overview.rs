@@ -608,7 +608,7 @@ impl Page<'_> {
                 && app.is_about_here(line)
         });
         let lines: Vec<_> = lines.take(300).collect();
-        let rows = crate::app::fold(lines.into_iter().rev());
+        let rows = crate::app::fold(lines.into_iter().rev(), &app.model.names());
         let skip = rows.len().saturating_sub(body.height.into());
         for (y, one) in rows.iter().skip(skip).enumerate() {
             let here = row(body, y as u16);

@@ -78,7 +78,12 @@ impl Page<'_> {
             spans.push(look.word(word));
             spans.push(Span::raw(" "));
         }
-        spans.extend(marked(look, &line.text, filter));
+        // It would name one of them only.
+        let text = match (row.about.len(), line.text.split_once(": ")) {
+            (2.., Some((_, text))) => format!("{} agents: {text}", row.about.len()),
+            _ => line.text.clone(),
+        };
+        spans.extend(marked(look, &text, filter));
         if row.lines == 1 {
             return clip(Line::from(spans), width);
         }

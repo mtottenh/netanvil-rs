@@ -70,14 +70,18 @@ static int may_fail(global_State *g)
 static void *allocate(void *ud, void *ptr, size_t osize, size_t nsize)
 {
   Memory *m = (Memory *)ud;
-  void *p = m->f(m->ud, ptr, osize, nsize);
-  if (LJ_LIKELY(p != NULL))
-    return p;
+  void *p;
   if (nsize == 0) {
-    if (m->L && ptr == (void *)L2GG(m->L))	/* The state is gone. */
+    /* The last block of a state contains the coroutine `L`. */
+    int last = m->L && ptr == (void *)L2GG(m->L);
+    m->f(m->ud, ptr, osize, 0);
+    if (last)
       free(m);
     return NULL;
   }
+  p = m->f(m->ud, ptr, osize, nsize);
+  if (LJ_LIKELY(p != NULL))
+    return p;
   /* No code expects that shrinking fails. */
   if (m->lift && (nsize <= osize || !may_fail(G(m->L)))) {
     m->lift(m->lift_ud, 1);

@@ -13,7 +13,8 @@
 
 use std::time::{Duration, Instant};
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::measurement::WallTime;
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkGroup, Criterion};
 
 use netanvil_plugin::wasm::{compile_wasm_module, WasmGenerator};
 use netanvil_plugin_luajit::LuaJitGenerator;
@@ -84,6 +85,30 @@ fn targets() -> Vec<String> {
 // on_response() per-call overhead
 // ---------------------------------------------------------------------------
 
+/// Measure `on_response`. That includes the time for making its argument, which is
+/// most of it if the script is not called at all.
+fn bench_percall<G: RequestGenerator>(
+    group: &mut BenchmarkGroup<WallTime>,
+    name: &str,
+    gen: &mut G,
+    with_headers: bool,
+) {
+    assert!(gen.wants_responses(), "{name} should want responses");
+    let mut id = 0u64;
+    group.bench_function(name, |b| {
+        b.iter(|| {
+            id += 1;
+            // All responses between two requests share the time limit of one
+            // call. Without any request, they would soon be skipped. It also
+            // fails if a response was not handled.
+            if id.is_multiple_of(1000) {
+                assert!(gen.generate(&make_context(id)).is_ok());
+            }
+            gen.on_response(black_box(&make_result(id, with_headers)));
+        })
+    });
+}
+
 fn bench_on_response_percall(c: &mut Criterion) {
     let mut group = c.benchmark_group("on_response_percall");
 
@@ -91,65 +116,24 @@ fn bench_on_response_percall(c: &mut Criterion) {
     let script_minimal = include_str!("../examples/scripts/response_handler_minimal.lua");
     let mut gen_minimal: LuaJitGenerator<HttpRequestSpec> =
         LuaJitGenerator::new(script_minimal, &targets()).expect("LuaJIT init");
-
-    assert!(
-        gen_minimal.wants_responses(),
-        "minimal script should want responses"
-    );
-
-    group.bench_function("luajit_minimal", |b| {
-        let mut id = 0u64;
-        b.iter(|| {
-            id += 1;
-            let result = make_result(id, false);
-            gen_minimal.on_response(&result);
-        })
-    });
+    bench_percall(&mut group, "luajit_minimal", &mut gen_minimal, false);
 
     // LuaJIT — with headers
     let script_headers = include_str!("../examples/scripts/response_handler.lua");
     let mut gen_headers: LuaJitGenerator<HttpRequestSpec> =
         LuaJitGenerator::new(script_headers, &targets()).expect("LuaJIT init");
-
-    group.bench_function("luajit_with_headers", |b| {
-        let mut id = 0u64;
-        b.iter(|| {
-            id += 1;
-            let result = make_result(id, true);
-            gen_headers.on_response(&result);
-        })
-    });
+    bench_percall(&mut group, "luajit_with_headers", &mut gen_headers, true);
 
     // WASM — with on_response + response_config (headers only)
     let wasm_bytes = include_bytes!("../testdata/netanvil_guest_wasm_response.wasm");
     let (engine, module) = compile_wasm_module(wasm_bytes).expect("WASM compile");
     let mut wasm_gen: WasmGenerator<HttpRequestSpec> =
         WasmGenerator::new(&engine, &module, &targets()).expect("WASM init");
-
-    assert!(
-        wasm_gen.wants_responses(),
-        "WASM guest should export on_response"
-    );
-
-    group.bench_function("wasm_with_headers", |b| {
-        let mut id = 0u64;
-        b.iter(|| {
-            id += 1;
-            let result = make_result(id, true);
-            wasm_gen.on_response(&result);
-        })
-    });
+    bench_percall(&mut group, "wasm_with_headers", &mut wasm_gen, true);
 
     // WASM — minimal response (no headers in result, but flags say yes)
     // This benchmarks the RawResult-only fast path when there's no var data.
-    group.bench_function("wasm_no_var_data", |b| {
-        let mut id = 0u64;
-        b.iter(|| {
-            id += 1;
-            let result = make_result(id, false); // no headers in result
-            wasm_gen.on_response(&result);
-        })
-    });
+    bench_percall(&mut group, "wasm_no_var_data", &mut wasm_gen, false);
 
     // Rhai — minimal
     let rhai_script = r#"
@@ -160,17 +144,7 @@ fn bench_on_response_percall(c: &mut Criterion) {
     "#;
     let mut rhai_gen: netanvil_plugin::RhaiGenerator<HttpRequestSpec> =
         netanvil_plugin::RhaiGenerator::new(rhai_script, &targets()).expect("Rhai init");
-
-    assert!(rhai_gen.wants_responses());
-
-    group.bench_function("rhai_minimal", |b| {
-        let mut id = 0u64;
-        b.iter(|| {
-            id += 1;
-            let result = make_result(id, false);
-            rhai_gen.on_response(&result);
-        })
-    });
+    bench_percall(&mut group, "rhai_minimal", &mut rhai_gen, false);
 
     group.finish();
 }

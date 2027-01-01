@@ -8,7 +8,8 @@
 
 use std::time::{Duration, Instant};
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::measurement::WallTime;
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkGroup, Criterion};
 
 use netanvil_plugin_python::PythonGenerator;
 use netanvil_types::{
@@ -97,36 +98,46 @@ fn bench_python_generate(c: &mut Criterion) {
 // on_response() per-call overhead
 // ---------------------------------------------------------------------------
 
+/// Measure `on_response`. That includes the time for making its argument, which is
+/// most of it if the script is not called at all.
+fn bench_percall<G: RequestGenerator>(
+    group: &mut BenchmarkGroup<WallTime>,
+    name: &str,
+    gen: &mut G,
+    with_headers: bool,
+) {
+    assert!(gen.wants_responses(), "{name} should want responses");
+    let mut id = 0u64;
+    group.bench_function(name, |b| {
+        b.iter(|| {
+            id += 1;
+            // All responses between two requests share the time limit of one
+            // call. Without any request, they would soon be skipped. It also
+            // fails if a response was not handled.
+            if id.is_multiple_of(1000) {
+                assert!(gen.generate(&make_context(id)).is_ok());
+            }
+            gen.on_response(black_box(&make_result(id, with_headers)));
+        })
+    });
+}
+
 fn bench_on_response_percall(c: &mut Criterion) {
     let mut group = c.benchmark_group("python_on_response_percall");
-    for (name, script, with_headers) in [
-        (
-            "minimal",
-            include_str!("../../netanvil-plugin/examples/scripts/response_handler_minimal.py"),
-            false,
-        ),
-        (
-            "with_headers",
-            include_str!("../../netanvil-plugin/examples/scripts/response_handler.py"),
-            true,
-        ),
-    ] {
-        let mut gen: PythonGenerator<HttpRequestSpec> =
-            PythonGenerator::new(script, &targets()).expect("Python init");
-        assert!(gen.wants_responses());
-        group.bench_function(name, |b| {
-            let mut id = 0u64;
-            b.iter(|| {
-                id += 1;
-                // All responses between two requests share one time limit.
-                // Without any request, they would soon be skipped.
-                if id.is_multiple_of(1000) {
-                    black_box(gen.generate(&make_context(id)).unwrap());
-                }
-                gen.on_response(black_box(&make_result(id, with_headers)));
-            })
-        });
-    }
+
+    // Minimal (no headers)
+    let script_minimal =
+        include_str!("../../netanvil-plugin/examples/scripts/response_handler_minimal.py");
+    let mut gen_minimal: PythonGenerator<HttpRequestSpec> =
+        PythonGenerator::new(script_minimal, &targets()).expect("Python init");
+    bench_percall(&mut group, "minimal", &mut gen_minimal, false);
+
+    // With headers
+    let script_headers = include_str!("../../netanvil-plugin/examples/scripts/response_handler.py");
+    let mut gen_headers: PythonGenerator<HttpRequestSpec> =
+        PythonGenerator::new(script_headers, &targets()).expect("Python init");
+    bench_percall(&mut group, "with_headers", &mut gen_headers, true);
+
     group.finish();
 }
 

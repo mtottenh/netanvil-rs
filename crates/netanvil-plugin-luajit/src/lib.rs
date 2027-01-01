@@ -26,7 +26,7 @@ use netanvil_plugin::spec::{
 use netanvil_plugin::types::{BodyForm, ResponseConfig};
 use netanvil_types::{PluginLimits, Protocol};
 
-use crate::sandbox::{lua_error, Sandbox};
+use crate::sandbox::{lua_error, table_of_texts, Sandbox};
 
 /// A RequestGenerator backed by LuaJIT.
 ///
@@ -141,9 +141,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
         };
         let call = |lua: &Lua| {
             let headers = result.response_headers.as_ref().filter(|_| wanted.headers);
-            let headers = headers
-                .map(|h| lua.create_table_from(h.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
-                .transpose()?;
+            let headers = headers.map(|h| table_of_texts(lua, h)).transpose()?;
             let body = result
                 .response_body
                 .as_ref()

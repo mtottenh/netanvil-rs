@@ -18,7 +18,7 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use memchr::memmem;
-use mlua::{prelude::*, ChunkMode, MultiValue};
+use mlua::{ffi, prelude::*, ChunkMode, MultiValue};
 use rand::Rng;
 
 use netanvil_plugin::error::{shorten, PluginError, Result};
@@ -143,6 +143,30 @@ impl Sandbox {
 /// Turns errors of Lua, which can carry values and text of the script.
 pub(crate) fn lua_error(what: &'static str) -> impl Fn(LuaError) -> PluginError {
     move |e| PluginError::Lua(shorten(format_args!("{what}: {e}")))
+}
+
+/// A table with these names and values. If a name is there twice, the last one
+/// counts.
+///
+/// `Lua::create_table_from` would do, but with a memory limit it makes three
+/// protected calls for each entry. That takes longer than most scripts do. This
+/// makes one for the whole table.
+pub(crate) fn table_of_texts(lua: &Lua, entries: &[(String, String)]) -> LuaResult<LuaTable> {
+    // Only saves the table from growing.
+    let count = entries.len().try_into().unwrap_or(0);
+    // SAFETY: uses three places of the stack, where a function has at least 20,
+    // and leaves the table there as its result. An error, such as that memory has
+    // run out, leaves the closure at once. It owns nothing that has to be dropped.
+    unsafe {
+        lua.exec_raw((), |state| {
+            ffi::lua_createtable(state, 0, count);
+            for (name, value) in entries {
+                ffi::lua_pushlstring(state, name.as_ptr().cast(), name.len());
+                ffi::lua_pushlstring(state, value.as_ptr().cast(), value.len());
+                ffi::lua_rawset(state, -3);
+            }
+        })
+    }
 }
 
 /// Run `sandbox.lua`. Returns the functions that call the script.
@@ -481,6 +505,55 @@ mod tests {
             lua.set_memory_limit(bytes).unwrap();
         }
         assert!(failures > 100, "{failures}");
+    }
+
+    #[test]
+    fn tables_of_texts_have_all_entries() {
+        let sandbox = empty_sandbox();
+        let entry = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let entries = [entry("a", "1"), entry("b\0", ""), entry("a", "2")];
+        let table = table_of_texts(&sandbox.lua, &entries).unwrap();
+        assert_eq!(table.get::<String>("a").unwrap(), "2");
+        assert_eq!(table.get::<String>("b\0").unwrap(), "");
+        assert_eq!(table.pairs::<String, String>().count(), 2);
+        let empty = table_of_texts(&sandbox.lua, &[]).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    /// A crash ends the whole test program.
+    #[test]
+    fn tables_of_texts_can_run_out_of_memory_at_any_entry() {
+        let sandbox = empty_sandbox();
+        let lua = &sandbox.lua;
+        let (mut failures, mut successes) = (0, 0);
+        for headroom in (0..6000).step_by(24) {
+            // New ones, so that Lua does not have them yet.
+            let entries: Vec<_> = (0..20)
+                .map(|i| {
+                    (
+                        format!("name {i} {headroom}"),
+                        format!("{headroom:>90} {i}"),
+                    )
+                })
+                .collect();
+            lua.gc_collect().unwrap();
+            lua.set_memory_limit(lua.used_memory() + headroom).unwrap();
+            let table = table_of_texts(lua, &entries);
+            lua.set_memory_limit(sandbox.limits.memory_bytes()).unwrap();
+            match table {
+                Ok(table) => {
+                    for (name, value) in &entries {
+                        assert_eq!(table.get::<String>(name.as_str()).unwrap(), *value);
+                    }
+                    successes += 1;
+                }
+                Err(e) => {
+                    assert!(e.to_string().contains("not enough memory"), "{e}");
+                    failures += 1;
+                }
+            }
+        }
+        assert!(failures > 50 && successes > 20, "{failures}, {successes}");
     }
 
     #[test]

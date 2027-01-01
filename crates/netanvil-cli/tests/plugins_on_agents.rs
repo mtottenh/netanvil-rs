@@ -284,6 +284,16 @@ fn plugins_run_on_agents_with_every_protocol() {
                 format!("function generate(ctx) {{ return {{ {request} }} }}"),
             ));
         }
+        if cfg!(feature = "python") {
+            let names = ["payload", "query_name", "query_type", "command"];
+            let dict = names.iter().fold(request.to_string(), |dict, name| {
+                dict.replace(&format!("{name}:"), &format!("'{name}':"))
+            });
+            plugins.push(plugin(
+                "generator.py",
+                format!("def generate(ctx): return {{ {dict} }}"),
+            ));
+        }
         for plugin in plugins {
             let requests = cluster.requests(&plugin, scheme, &start_server());
             assert!(
@@ -343,6 +353,16 @@ fn agents_use_the_same_ids_but_different_random_numbers() {
             return { url: `${target}/js/${ctx.request_id}/${ctx.core_id}/${instance}` };
         }",
     );
+    let python = plugin(
+        "generator.py",
+        "import random
+instance = random.getrandbits(30)
+def init(targets):
+    global target
+    target = targets[0]
+def generate(ctx):
+    return {'url': f'{target}/python/{ctx.request_id}/{ctx.core_id}/{instance}'}",
+    );
     let mut cases = vec![
         (hybrid, "GET /hybrid/0/0/", true),
         (lua, "GET /lua/0/0/", true),
@@ -351,6 +371,9 @@ fn agents_use_the_same_ids_but_different_random_numbers() {
     ];
     if cfg!(feature = "v8") {
         cases.push((js, "GET /js/0/0/", true));
+    }
+    if cfg!(feature = "python") {
+        cases.push((python, "GET /python/0/0/", true));
     }
     for (plugin, first, random) in cases {
         let requests = cluster.requests(&plugin, "http", &server);

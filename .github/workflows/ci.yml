@@ -10,7 +10,8 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  # The Rust of the jobs in which a warning is an error: clippy, v8 and lua54.
+  # The Rust of the jobs in which a warning is an error: clippy, v8, python and
+  # lua54.
   # It is fixed, so that a new release of Rust cannot turn them red without a
   # change of ours. To raise it, install the new release, make the commands of
   # these jobs pass with it, and change this line.
@@ -74,6 +75,41 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited --nofile=65536:65536
           cargo test --locked --no-fail-fast -p netanvil-plugin-v8 -p netanvil-runner --features netanvil-runner/v8
           cargo test --locked -p netanvil-cli --features v8 --test plugins_on_agents
+
+  # Python is not part of the default build, as it needs the Python of the
+  # machine. That of Ubuntu 24.04 is 3.12, the oldest that is supported. 3.14 is the
+  # first that protects the stack itself, so it takes other paths here.
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+      - run: |
+          rustup toolchain install "$LINT_RUST" --profile minimal --component clippy
+          echo "RUSTUP_TOOLCHAIN=$LINT_RUST" >> "$GITHUB_ENV"
+          echo "PYO3_PYTHON=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-${{ matrix.python }}
+      - run: >
+          cargo clippy --locked --all-targets
+          -p netanvil-plugin-python -p netanvil-runner -p netanvil-cli
+          --features netanvil-runner/python,netanvil-cli/python
+          -- -D warnings
+      - run: cargo doc --locked --no-deps -p netanvil-plugin-python
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: |
+          sudo prlimit --pid $$ --memlock=unlimited --nofile=65536:65536
+          cargo test --locked --no-fail-fast -p netanvil-plugin-python -p netanvil-runner --features netanvil-runner/python
+          cargo test --locked -p netanvil-cli --features python --test plugins_on_agents
 
   # Lua 5.4 takes the place of LuaJIT, so this is a build of its own.
   lua54:

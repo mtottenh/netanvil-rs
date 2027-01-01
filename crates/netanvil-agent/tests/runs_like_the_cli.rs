@@ -249,6 +249,7 @@ fn the_submission_policy_applies_to_every_plugin_type() {
         PluginType::Rhai,
         PluginType::Wasm,
         PluginType::Js,
+        PluginType::Python,
     ] {
         let base = || TestConfig {
             plugin: Some(PluginConfig {

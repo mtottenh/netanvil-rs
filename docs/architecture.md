@@ -683,7 +683,7 @@ Each I/O worker runs the same pipeline per request:
 
 1. **Generate** — `RequestGenerator::generate()` produces a protocol-specific
    request spec (HTTP, TCP, UDP, DNS, or Redis). Generators may be native Rust
-   or a plugin runtime (Lua, Rhai, WASM, V8). When a generator returns an error,
+   or a plugin runtime (Lua, Rhai, WASM, V8, Python). When a generator returns an error,
    the worker counts it with `MetricsCollector::record_generator_error()` and
    sends nothing; the remaining steps are skipped.
 
@@ -984,11 +984,12 @@ runtime supports all protocols at once.
 | Rhai | `netanvil-plugin` | Per-request scripting, interpreted |
 | WASM | `netanvil-plugin` | Compiled module via wasmtime |
 | V8 JavaScript | `netanvil-plugin-v8` | Feature-gated (`--features v8`) due to binary size |
+| Python | `netanvil-plugin-python` | Feature-gated (`--features python`), because the program then needs the shared library of CPython. One interpreter with a lock of its own (PEP 684) per instance, so that the cores do not wait for each other. Uses the C API through `pyo3-ffi`, as PyO3 itself does not support more than one interpreter |
 
-Plugins are untrusted, because whoever may submit a test to an agent chooses the
-plugin. Every call into one runs through a `Watch` with a time limit. A single
-watchdog thread per process looks at all watches every 5 ms and interrupts calls
-that take too long, so the hot path only pays for two stores:
+Except for Python, plugins are treated as untrusted, because whoever may submit one to
+an agent chooses what it does. Every call into one runs through a `Watch` with a time
+limit. A single watchdog thread per process looks at all watches every 5 ms and
+interrupts calls that take too long, so the hot path only pays for two stores:
 
 | Runtime | How a call is interrupted | Afterwards | Memory limit |
 |---------|---------------------------|------------|--------------|
@@ -997,10 +998,19 @@ that take too long, so the hot path only pays for two stores:
 | Lua 5.4 | A hook runs every 1,000 instructions, because it cannot be set from another thread | State stays usable | Allocator of the state |
 | Rhai | The interpreter asks before every operation | State stays usable; loaded again if its variables fill the memory | The global allocator counts what each thread allocates; checked before every operation |
 | V8 | `TerminateExecution` | Isolate stays usable; new one if it was out of memory | Heap limit and array buffer allocator |
+| Python | `PyThreadState_SetAsyncExc` raises an exception in the script. That needs the lock of the interpreter, which a function in C may not release for a long time. So a thread of its own waits for it, not the watchdog | Interpreter stays usable; new one if its variables fill the memory | The allocators of CPython are replaced with ones that count for the interpreter that the thread runs |
 
 V8 does not enforce this against a determined script. The runner refuses
 JavaScript unless the process has called `allow_js_plugins()`, which the CLI does
 for its own tests and an agent only with `--allow-js-plugins`.
+
+Python is not confined at all: its scripts can use files, the network and other
+programs, and the limits only catch mistakes. CPython has no sandbox, and its standard
+library, which is the reason to use it, is there to reach the system. It therefore
+relies on who may submit plugins (see [Security](#security)), and is only in
+builds that ask for it. There is no option like `--allow-js-plugins`, because an agent
+only obeys leaders with a certificate, and whoever builds it with Python has already
+made that decision.
 
 See [plugins.md](plugins.md) for the user-facing plugin guide.
 
@@ -1169,7 +1179,7 @@ build without it.
 | Somebody who may do everything at a leader (`operator`) | Run plugins on all agents, control every test | Trusted with that. The leader records what they do |
 | Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
 | An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody, and it cannot report in the name of another agent |
-| A plugin that got out of its limits | What the agent can do | An agent runs no plugins if it finds a private key beside its own that is good for other machines |
+| A plugin that got out of its limits, or one in Python | What the agent can do | An agent runs no plugins if it finds a private key beside its own that is good for other machines |
 | Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader, and so are the list of users and their CA. A key that others can read is refused |
 
 Not covered: what other programs of the same user do, as they can read its keys. What
@@ -2551,6 +2561,7 @@ netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits
 netanvil-plugin-luajit  Lua per-request generator (LuaJIT by default).
 netanvil-plugin-lua54   The same with Lua 5.4, in builds without LuaJIT.
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
+netanvil-plugin-python  Python generator (feature-gated).
 netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing,
                         and a model of a target that needs no socket.
 netanvil-runner         Turns a TestConfig into a running test, and compares it with
@@ -2576,10 +2587,10 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `core` | `types`, `metrics`, `topology`, `clock` |
 | `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `clock`, `net` |
 | `plugin` | `types`, `sampling` |
-| `plugin-luajit`, `plugin-v8` | `types`, `plugin` |
+| `plugin-luajit`, `plugin-v8`, `plugin-python` | `types`, `plugin` |
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
 | `test-servers` | `types`, `topology`, `clock` |
-| `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
+| `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8`, `plugin-python` |
 | `api` | `types`, `topology`, `metrics`, `core`, `proto`, `serve` |
 | `agent` | `types`, `metrics`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |

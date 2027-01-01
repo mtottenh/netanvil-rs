@@ -203,6 +203,8 @@ mod tests {
             ("a.txt", "rhai", PluginType::Rhai),
             ("a.js", "auto", PluginType::Js),
             ("a.txt", "JS", PluginType::Js),
+            ("a.py", "auto", PluginType::Python),
+            ("a.txt", "python", PluginType::Python),
         ] {
             let detected = detect_plugin_type(path, explicit).unwrap();
             assert_eq!(detected, expected, "{path} {explicit}");

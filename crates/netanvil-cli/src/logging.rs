@@ -213,7 +213,7 @@ fn is_about_a_test(target: &str) -> bool {
 /// so that nobody has to remember that when they write one about users, clients, certificates
 /// or other tests. Who else uses the agents of a leader is said in some of these, as
 /// everybody who may look at a test sees that in `GET /agents`.
-const ABOUT_A_TEST: [&str; 21] = [
+const ABOUT_A_TEST: [&str; 22] = [
     "netanvil_core",
     "netanvil_runner",
     "netanvil_http",
@@ -228,6 +228,7 @@ const ABOUT_A_TEST: [&str; 21] = [
     "netanvil_plugin",
     "netanvil_plugin_luajit",
     "netanvil_plugin_v8",
+    "netanvil_plugin_python",
     "netanvil_agent::lifecycle",
     "netanvil_agent::details",
     "netanvil_distributed::coordinator",

@@ -20,6 +20,7 @@ members = [
     "crates/netanvil-plugin-luajit",
     "crates/netanvil-plugin-lua54",
     "crates/netanvil-plugin-v8",
+    "crates/netanvil-plugin-python",
     "crates/netanvil-tcp",
     "crates/netanvil-udp",
     "crates/netanvil-dns",
@@ -36,6 +37,9 @@ members = [
 # `-p netanvil-plugin-lua54`.
 # V8 is left out because it is large. Build it with `--features v8` or
 # `-p netanvil-plugin-v8`.
+# Python is left out because programs with it need the shared library of the
+# Python they were built with. Build it with `--features python` or
+# `-p netanvil-plugin-python`.
 default-members = [
     "crates/netanvil-types",
     "crates/netanvil-proto",
@@ -144,6 +148,7 @@ netanvil-plugin = { path = "crates/netanvil-plugin" }
 netanvil-plugin-luajit = { path = "crates/netanvil-plugin-luajit" }
 netanvil-plugin-lua54 = { path = "crates/netanvil-plugin-lua54" }
 netanvil-plugin-v8 = { path = "crates/netanvil-plugin-v8" }
+netanvil-plugin-python = { path = "crates/netanvil-plugin-python" }
 netanvil-events = { path = "crates/netanvil-events" }
 netanvil-net = { path = "crates/netanvil-net" }
 netanvil-tcp = { path = "crates/netanvil-tcp" }

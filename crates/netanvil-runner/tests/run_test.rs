@@ -441,6 +441,22 @@ impl Relay {
             );
             plugins.push(plugin(PluginType::Js, js));
         }
+        if cfg!(feature = "python") {
+            let dict = (self.request.split(", "))
+                .map(|field| format!("'{}", field.replacen(" =", "':", 1)))
+                .collect::<Vec<_>>();
+            let python = format!(
+                "text = 'first'
+def generate(ctx): return {{ {} }}
+def response_config(): return {{'body': 'bytes'}}
+def on_response(r):
+    global text
+    part = r.body[{from}:{to}].decode()
+    text = f'<{{part}}>{{\"none\" if r.status is None else r.status}} {{len(r.body)}}'",
+                dict.join(", ").replace("X", "text")
+            );
+            plugins.push(plugin(PluginType::Python, python));
+        }
         plugins.into_iter().flatten().collect()
     }
 
@@ -580,6 +596,24 @@ fn js_plugin_reaches_the_configured_target() {
         )
     });
     assert_eq!(server.distinct(), ["ECHO js"]);
+}
+
+#[cfg(feature = "python")]
+#[test]
+fn python_plugin_reaches_the_configured_target() {
+    let _alone = alone();
+    let server = recording::redis();
+    run_clean(TestConfig {
+        plugin: plugin(
+            PluginType::Python,
+            "def generate(ctx): return {'command': 'ECHO', 'args': ['python']}",
+        ),
+        ..config(
+            &[url(&server, "redis")],
+            ProtocolConfig::Redis(Default::default()),
+        )
+    });
+    assert_eq!(server.distinct(), ["ECHO python"]);
 }
 
 #[test]
@@ -786,6 +820,18 @@ fn a_plugin_that_exceeds_a_limit_only_loses_that_request() {
             }}"
         ),
     ));
+    #[cfg(feature = "python")]
+    plugins.push(plugin(
+        PluginType::Python,
+        format!(
+            "n = 0
+def generate(ctx):
+    global n
+    n += 1
+    while n % 2 == 0: pass
+    return {{'method': 'GET', 'url': '{url}'}}"
+        ),
+    ));
     for mut plugin in plugins {
         let before = server.requests().len() as u64;
         plugin.as_mut().unwrap().limits.call_timeout = Duration::from_millis(50);
@@ -829,6 +875,8 @@ fn a_plugin_that_never_finishes_loading_fails_the_start() {
         ),
         #[cfg(feature = "v8")]
         (PluginType::Js, "while (true) {}".to_string()),
+        #[cfg(feature = "python")]
+        (PluginType::Python, "while True: pass".to_string()),
     ] {
         let mut plugin = plugin(plugin_type, source);
         plugin.as_mut().unwrap().limits.load_timeout = Duration::from_millis(100);
@@ -964,6 +1012,12 @@ fn unusable_configurations_are_rejected_before_the_start() {
         (PluginType::Rhai, "let x = 1;", "generate"),
         #[cfg(not(feature = "v8"))]
         (PluginType::Js, "function generate() {}", "v8"),
+        #[cfg(not(feature = "python"))]
+        (
+            PluginType::Python,
+            "def generate(ctx): pass",
+            "--features python",
+        ),
     ] {
         rejects(
             TestConfig {

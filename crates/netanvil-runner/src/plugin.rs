@@ -49,7 +49,9 @@ static JS_ALLOWED: AtomicBool = AtomicBool::new(false);
 /// The limits of plugins do not hold for a malicious script: V8 cannot
 /// interrupt some of its functions, and ends the process when others need too
 /// much memory. So this is for processes where whoever starts the tests also
-/// owns the process. The other plugin runtimes need no such permission.
+/// owns the process. Most other plugin runtimes need no such permission. Python
+/// does not ask for it either, although its scripts can do even more: whoever
+/// builds with it has decided that.
 ///
 /// Fails if this build does not support JavaScript.
 #[cfg(feature = "v8")]
@@ -108,6 +110,17 @@ pub(crate) fn factory<S: PluginSpec>(
         }
         #[cfg(not(feature = "v8"))]
         PluginType::Js => Err(no_javascript()),
+        #[cfg(feature = "python")]
+        PluginType::Python => {
+            let script = script(plugin)?;
+            per_core(move || {
+                netanvil_plugin_python::PythonGenerator::with_setup(&script, setup.clone())
+            })
+        }
+        #[cfg(not(feature = "python"))]
+        PluginType::Python => Err(PluginError::Init(
+            "Python support is not built in; rebuild with `--features python`".into(),
+        )),
         PluginType::Hybrid => Err(PluginError::Init("hybrid plugins only support HTTP".into())),
     }
     .map_err(load_error)

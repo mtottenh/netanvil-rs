@@ -1,6 +1,6 @@
 # Plugin Examples
 
-Example Lua, Rhai, JavaScript and WASM request generators for netanvil-rs.
+Example Lua, Rhai, JavaScript, Python and WASM request generators for netanvil-rs.
 
 ## Plugin Modes
 
@@ -13,6 +13,7 @@ netanvil-rs supports these plugin execution modes:
 | **Rhai** | Rhai per request | Like Lua, with a syntax like Rust |
 | **WASM** | Rust, C | Maximum performance with full flexibility |
 | **JavaScript** | V8, in builds with `--features v8` | Like Lua |
+| **Python** | CPython, in builds with `--features python` | Scripts that need its standard library |
 
 See [docs/plugins.md](../../../../docs/plugins.md) for their limits and
 performance.
@@ -40,6 +41,7 @@ To write your own first plugin step by step, in Lua or in WASM, follow
 
 - **[generator.lua](generator.lua)** — Minimal Lua generator: round-robin URLs with JSON body. Start here to understand the plugin API contract.
 - **[generator.rhai](generator.rhai)** — The same in Rhai.
+- **[generator.py](generator.py)** — The same in Python.
 - **[hybrid_config.lua](hybrid_config.lua)** — Zero-overhead hybrid mode: URL patterns with weighted selection, evaluated entirely in native Rust.
 
 ### HTTP Workloads
@@ -48,6 +50,8 @@ To write your own first plugin step by step, in Lua or in WASM, follow
 - **[session_generator.lua](session_generator.lua)** — Multi-step user session flow (login, browse, purchase) with per-user auth tokens. Demonstrates stateful logic impossible in hybrid mode.
 - **[graphql_queries.lua](graphql_queries.lua)** — GraphQL endpoint testing with mixed queries and mutations of varying complexity.
 - **[url_patterns.lua](url_patterns.lua)** — Parameterized URL generation with random path segments. Useful for cache/CDN testing where URL distribution matters.
+
+- **[signed_requests.py](signed_requests.py)** — Signed JSON orders with random content in Python: HMAC, UUIDs and JSON come from its standard library.
 
 ### DNS Workloads
 
@@ -59,7 +63,7 @@ See [`examples/wasm-plugin/`](../../../../examples/wasm-plugin/) for a WASM plug
 
 ## Plugin API
 
-Every Lua, Rhai or JavaScript plugin must define a `generate(ctx)` function. The context
+Every Lua, Rhai, JavaScript or Python plugin must define a `generate(ctx)` function. The context
 is the same across all protocols:
 
 ```lua

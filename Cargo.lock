@@ -2861,6 +2861,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "netanvil-plugin-python"
+version = "0.1.36"
+dependencies = [
+ "criterion",
+ "libc",
+ "netanvil-plugin",
+ "netanvil-types",
+ "pyo3-build-config",
+ "pyo3-ffi",
+ "tracing",
+]
+
+[[package]]
 name = "netanvil-plugin-v8"
 version = "0.1.36"
 dependencies = [
@@ -2913,6 +2926,7 @@ dependencies = [
  "netanvil-plugin",
  "netanvil-plugin-lua54",
  "netanvil-plugin-luajit",
+ "netanvil-plugin-python",
  "netanvil-plugin-v8",
  "netanvil-redis",
  "netanvil-tcp",
@@ -3391,6 +3405,25 @@ dependencies = [
  "log",
  "sptr",
  "wasmtime-math",
+]
+
+[[package]]
+name = "pyo3-build-config"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70130e2b6dd1ee589a8788026a429561ca5c40fa7a2fa7914c2282eddae24700"
+dependencies = [
+ "target-lexicon",
+]
+
+[[package]]
+name = "pyo3-ffi"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e7ff73c555c286d212d4ce7e5fbda845a973c4f61bd5f160f5f2c3c2a04d1c4"
+dependencies = [
+ "libc",
+ "pyo3-build-config",
 ]
 
 [[package]]

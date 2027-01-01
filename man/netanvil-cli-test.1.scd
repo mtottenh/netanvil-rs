@@ -27,7 +27,7 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 	protocol executor -- see *netanvil-protocols*(7).
 
 *--plugin* _PATH_
-	Path to a plugin script (_.lua_, _.rhai_, _.js_) or WASM module (_.wasm_). The
+	Path to a plugin script (_.lua_, _.rhai_, _.js_, _.py_) or WASM module (_.wasm_). The
 	plugin generates the requests. It is given the *--url* targets, which
 	also select the protocol. Without *--url*, the plugin has to return
 	complete HTTP URLs of its own.
@@ -38,7 +38,7 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 *--plugin-type* _TYPE_
 	_hybrid_ (Lua config -> native hot path), _lua_ (Lua per-request,
 	compiled by LuaJIT), _rhai_ (Rhai per-request), _wasm_ (WASM per-request), _js_ (V8 JavaScript; requires *v8* feature),
-	or _auto_ (detect from extension). Default: _auto_.
+	_python_ (Python per-request; requires *python* feature) or _auto_ (detect from extension). Default: _auto_.
 
 *--plugin-load-timeout* _DURATION_
 	Time that loading the plugin, including its *init* function, may take, at

@@ -21,6 +21,7 @@ netanvil-plugin = { workspace = true }
 netanvil-plugin-luajit = { workspace = true, optional = true }
 netanvil-plugin-lua54 = { workspace = true, optional = true }
 netanvil-plugin-v8 = { workspace = true, optional = true }
+netanvil-plugin-python = { workspace = true, optional = true }
 http = { workspace = true }
 flume = { workspace = true }
 tracing = { workspace = true }
@@ -34,6 +35,9 @@ luajit = ["dep:netanvil-plugin-luajit"]
 lua54 = ["dep:netanvil-plugin-lua54"]
 # JavaScript plugins. Off by default because V8 is large and slow to build.
 v8 = ["dep:netanvil-plugin-v8"]
+# Python plugins. Off by default because the program then needs the shared
+# library of the Python it was built with.
+python = ["dep:netanvil-plugin-python"]
 
 [dev-dependencies]
 arrow-array = "58"

@@ -168,8 +168,9 @@ pub trait PluginSpec: ProtocolSpec + Sized + 'static {
     /// Test options that fill in what the plugin leaves out.
     type Config: Clone + Default + Send + Sync + 'static;
 
-    /// The plugin's output before defaults are applied.
-    type Output;
+    /// The plugin's output before defaults are applied. `Send` shows that it
+    /// keeps nothing of the runtime.
+    type Output: Send;
 
     /// Per-core state for applying defaults.
     type Defaults;

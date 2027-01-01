@@ -80,6 +80,11 @@ leader. See *CERTIFICATES*.
 	malicious JavaScript plugin can block or crash the agent. Use this only
 	if you trust everybody who can submit tests to it.
 
+	Python plugins need no such option, but only run in builds with the
+	*python* feature. They can do everything that the user of the agent can, so
+	that everybody who may submit them has, in effect, a shell of that user. See
+	_docs/plugins.md_ in the source of the program.
+
 	The other plugins cannot exceed their memory limit or reach anything
 	outside of their own data. WASM and Rhai plugins cannot exceed their time
 	limit either, but a Lua plugin that was built for it can block its cores. The

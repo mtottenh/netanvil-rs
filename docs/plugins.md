@@ -27,11 +27,15 @@ netanvil-cli test --url http://api.example.com --plugin generator.wasm
 
 # JavaScript: V8, only in builds with `--features v8` (any protocol)
 netanvil-cli test --url http://api.example.com --plugin generator.js
+
+# Python: with its standard library, only in builds with `--features python` (any protocol)
+netanvil-cli test --url http://api.example.com --plugin generator.py
 ```
 
-The `--plugin-type` flag accepts `hybrid`, `lua`, `rhai`, `wasm`, or `js`. If
-omitted, it is auto-detected from the file extension (`.lua` defaults to
-per-request Lua, `.rhai` to Rhai, `.wasm` to WASM, `.js` to JavaScript).
+The `--plugin-type` flag accepts `hybrid`, `lua`, `rhai`, `wasm`, `js`, or `python`.
+If omitted, it is auto-detected from the file extension (`.lua` defaults to
+per-request Lua, `.rhai` to Rhai, `.wasm` to WASM, `.js` to JavaScript, `.py` to
+Python).
 
 `--url` and `--plugin` belong together: the plugin gets the URLs in `init`. An
 HTTP plugin that returns complete URLs of its own can do without `--url`.
@@ -41,7 +45,7 @@ The scheme of `--url` selects the protocol: `http://` or `https://` for HTTP,
 plugin's `generate()` function must return a table matching the protocol (see
 [Multi-Protocol Plugins](#multi-protocol-plugins) below).
 
-CI runs the Lua and Rhai scripts of this document, and builds its WASM example
+CI runs the Lua, Rhai and Python scripts of this document, and builds its WASM example
 from the files it shows. It does not run the JavaScript blocks, or those that are
 only fragments.
 
@@ -383,25 +387,25 @@ On agents it runs like the Lua script: give `leader` the `.wasm` file.
 
 ## Plugin Types at a Glance
 
-| Capability                      | Hybrid       | Lua           | Rhai          | WASM           | JavaScript    |
-|---------------------------------|--------------|---------------|---------------|----------------|---------------|
-| Protocol support                | HTTP only    | All           | All           | All            | All           |
-| Conditional logic per request   | No           | Yes           | Yes           | Yes            | Yes           |
-| Stateful across requests        | Counter only | Yes (globals) | Yes (globals) | Yes (globals)  | Yes (globals) |
-| Dynamic HTTP method per request | No           | Yes           | Yes           | Yes            | Yes           |
-| Dynamic headers per request     | No           | Yes           | Yes           | Yes            | Yes           |
-| Session simulation              | No           | Yes           | Yes           | Yes            | Yes           |
-| Language                        | Lua (config) | Lua 5.1 or [5.4](#lua-54) | Rhai | Rust, C -> WASM | JavaScript    |
-| Runs as                         | Native code  | Machine code (LuaJIT) | Interpreted | Machine code | Machine code |
-| Confined to its own data        | Yes          | Yes           | Yes           | Yes            | Yes           |
-| Time and memory limits hold for malicious plugins | Memory only | Memory only | Yes, see below | Yes | No |
-| Debugging                       | Easy         | `print` to the log | `print` to the log | Limited | Limited |
-| Availability                    | Always       | Always        | Always        | Always         | `--features v8` |
+| Capability                      | Hybrid       | Lua           | Rhai          | WASM           | JavaScript    | Python        |
+|---------------------------------|--------------|---------------|---------------|----------------|---------------|---------------|
+| Protocol support                | HTTP only    | All           | All           | All            | All           | All           |
+| Conditional logic per request   | No           | Yes           | Yes           | Yes            | Yes           | Yes           |
+| Stateful across requests        | Counter only | Yes (globals) | Yes (globals) | Yes (globals)  | Yes (globals) | Yes (globals) |
+| Dynamic HTTP method per request | No           | Yes           | Yes           | Yes            | Yes           | Yes           |
+| Dynamic headers per request     | No           | Yes           | Yes           | Yes            | Yes           | Yes           |
+| Session simulation              | No           | Yes           | Yes           | Yes            | Yes           | Yes           |
+| Language                        | Lua (config) | Lua 5.1 or [5.4](#lua-54) | Rhai | Rust, C -> WASM | JavaScript    | Python 3.12 or later |
+| Runs as                         | Native code  | Machine code (LuaJIT) | Interpreted | Machine code | Machine code | Interpreted   |
+| Confined to its own data        | Yes          | Yes           | Yes           | Yes            | Yes           | No            |
+| Time and memory limits hold for malicious plugins | Memory only | Memory only | Yes, see below | Yes | No | No |
+| Debugging                       | Easy         | `print` to the log | `print` to the log | Limited | Limited | `print` and exceptions to the log |
+| Availability                    | Always       | Always        | Always        | Always         | `--features v8` | `--features python` |
 
 ## Limits and Access
 
-Whoever can submit a test chooses its plugin, so plugins are treated as
-untrusted code. What is guaranteed depends on the runtime:
+Whoever can submit a test with a plugin chooses what it does, so all runtimes but
+Python confine plugins. What is guaranteed depends on the runtime:
 
 - **WASM**: a plugin reaches nothing outside of its instance, and all limits
   hold.
@@ -413,6 +417,7 @@ untrusted code. What is guaranteed depends on the runtime:
   hold. They are checked between the operations of a script, so a single
   operation can exceed the memory limit for a moment.
 - **JavaScript**: see [below](#javascript).
+- **Python**: a plugin can do whatever the process can, see [below](#python).
 
 If a plugin does not stop, the test still ends and its result is kept. All requests
 that these threads did not report count as abandoned. The result has an `error`
@@ -449,10 +454,10 @@ A plugin that exceeds a limit while it is loading fails the start of the test.
 Later, the call is stopped and counts as a [generator error](#errors). What
 happens to the plugin's own state depends on the runtime:
 
-- **Lua**, **Rhai** and **JavaScript** keep it, and the next call goes on with whatever
-  the stopped one left behind. JavaScript that has run out of memory is loaded
-  again with the current targets, and so is a Rhai script that ran out of memory
-  because its variables fill more than half of it.
+- **Lua**, **Rhai**, **JavaScript** and **Python** keep it, and the next call goes on
+  with whatever the stopped one left behind. JavaScript that has run out of memory is
+  loaded again with the current targets, and so is a Rhai or Python script that ran
+  out of memory because its variables fill more than half of it.
 - **WASM** modules are always loaded again with the current targets, also after
   a trap such as a Rust panic.
 
@@ -468,7 +473,7 @@ megabytes, with tens of thousands of functions, or with single functions that
 combine very many loops, branches and variables. A process compiles one module at
 a time.
 
-Plugins cannot reach anything outside of their instance:
+Plugins in all languages but Python cannot reach anything outside of their instance:
 
 | Runtime | Available | Not available |
 |---------|-----------|---------------|
@@ -477,6 +482,7 @@ Plugins cannot reach anything outside of their instance:
 | Rhai | The language and its standard functions, `print` (to the log, up to 1000 lines) | `import`, `eval`, `sleep`, `curry`, closures that capture variables |
 | WASM | WASI clocks and random numbers; empty arguments and environment; output is discarded | Files, sockets, waiting, threads, all imports that are not from WASI |
 | JavaScript | The language itself | Files, network, timers, modules, `WebAssembly`, `SharedArrayBuffer`, `Atomics`, resizable `ArrayBuffer`s |
+| Python | The language, its standard library and installed modules; files, network, programs, environment; `print` (to the log, up to 1000 lines) | Threads, `fork`, standard input, extension modules that do not support more than one interpreter |
 
 A plugin's requests can go to any address, not only to the configured targets.
 
@@ -487,6 +493,34 @@ interrupt all of its built-in functions, and it ends the whole process when a
 single operation needs more memory than it supports. The limits catch mistakes
 but not attacks. An agent therefore refuses JavaScript plugins unless it is
 started with `--allow-js-plugins`.
+
+### Python
+
+**A Python plugin can do everything that the user can who runs `netanvil-cli`**: read
+and write files, use the network, start programs. Nothing confines it, and the limits
+catch mistakes, not attacks. What keeps strangers out is who may bring one:
+
+- Builds have no Python, unless they were made with `--features python`.
+- An agent only obeys leaders, which it knows by their certificates, and a leader
+  daemon only takes plugins from an `operator`.
+
+So on agents with Python, every `operator` and everybody with a copy of a leader's key
+has, in effect, a shell of the user that runs the agent. Give that user no more rights
+than it needs. There is no option that turns Python off in such a build: for agents
+that should not have it, use one without the feature.
+
+The limits work like this:
+
+- The time limit raises an exception in the script, as soon as Python gets to its next
+  instruction. It is not an `Exception`, so `except Exception` does not catch it. A
+  single function written in C is not interrupted: `time.sleep(60)`, a regular
+  expression that tries too many combinations or a sum over a very large `range` holds
+  up its core until it is done. The call counts as one that took too long then, and if
+  it does not end in time, the same happens as for [other plugins](#limits-and-access)
+  that do not stop.
+- The memory limit applies to everything that Python allocates, and a script that
+  exceeds it gets a `MemoryError`. Extension modules with an allocator of their own are
+  not counted.
 
 ## Multi-Protocol Plugins
 
@@ -526,12 +560,14 @@ return {
 `headers` can be written in two ways, in all the languages:
 
 - A map from names to values: `{ ["X-User"] = "1" }` in Lua, `#{ "X-User": "1" }`
-  in Rhai, `{ "X-User": "1" }` in JavaScript. The headers are sent sorted by name.
-- A list of pairs, `{ { "X-User", "1" } }`, or `[["X-User", "1"]]` in Rhai and
-  JavaScript, which keeps their order and can name a header twice.
+  in Rhai, `{ "X-User": "1" }` in JavaScript and Python. The headers are sent sorted by
+  name.
+- A list of pairs, `{ { "X-User", "1" } }`, or `[["X-User", "1"]]` in Rhai,
+  JavaScript and Python, which keeps their order and can name a header twice. In
+  Python, tuples will do as well.
 
-Numbers are converted to strings in Lua and JavaScript; Rhai needs strings, so
-write `"" + n`. A table that mixes both forms, or has a value that is not a
+Numbers are converted to strings in Lua and JavaScript; Rhai and Python need strings, so
+write `"" + n` or `str(n)`. A table that mixes both forms, or has a value that is not a
 string or number, is an error that names the field, as is a field that the
 protocol of the run does not have.
 
@@ -642,6 +678,7 @@ What this means for the outcome of `test` and `leader`:
 | Rhai        | Yes  | Yes | Yes | Yes | Yes   |
 | WASM        | Yes  | Yes | Yes | Yes | Yes   |
 | JavaScript  | Yes  | Yes | Yes | Yes | Yes   |
+| Python      | Yes  | Yes | Yes | Yes | Yes   |
 
 Hybrid plugins remain HTTP-only because they produce a declarative
 `GeneratorConfig` with HTTP-specific fields (method, URL patterns, headers). The
@@ -667,7 +704,7 @@ A plugin is a program that all agents run, so a leader daemon only takes it from
 `operator`, see netanvil-cli-users(1).
 
 In a test for a leader daemon (`POST /tests`), `source` is the file in Base64, and
-`plugin_type` is `Hybrid`, `Lua`, `Rhai`, `Wasm` or `Js`:
+`plugin_type` is `Hybrid`, `Lua`, `Rhai`, `Wasm`, `Js` or `Python`:
 
 ```json TestConfig
 {
@@ -688,6 +725,7 @@ differently there:
 |                         | Local test | Agent |
 |-------------------------|------------|-------|
 | JavaScript              | Needs a build with `--features v8` | Also needs `--allow-js-plugins` |
+| Python                  | Needs a build with `--features python` | The same. Version and modules are those of the agent |
 | Version of Lua          | That of the build | That of the agent's build |
 | `--plugin-load-timeout` | Up to 60 s | Up to 30 s, or `--max-plugin-load-timeout` |
 | `--plugin-call-timeout` | Up to 10 s | Up to 5 s, or `--max-plugin-call-timeout` |
@@ -722,13 +760,14 @@ each other. What to consider when writing one:
   end
   ```
 
-- **Random numbers** differ between all instances in Lua, JavaScript and WASM. In
+- **Random numbers** differ between all instances in Lua, JavaScript, Python and WASM. In
   hybrid plugins, `configure` runs once for each agent, so a random number in a
   pattern differs between agents but not between their cores. A script that calls
   `math.randomseed` with a fixed value or `ctx.core_id` sends the same requests from
   all agents. Rhai has no random numbers, so the agents send the same there.
-- **Files** cannot be read by any plugin, on whatever machine. Data such as a pool of
-  users has to be in the script.
+- **Files** can only be read by Python plugins, and those of an agent are on its own
+  machine. Data such as a pool of users has to be in the script, which is all that the
+  leader sends.
 - **Names** of targets are looked up by every agent itself, and `localhost` is its own
   machine.
 
@@ -1253,7 +1292,8 @@ Is the protocol HTTP?
 | TCP echo testing with varied payloads            | Lua         |
 | UDP syslog message generation                     | Lua         |
 | DNS zone transfer stress testing (varied types)  | Lua         |
-| HMAC-signed requests                              | WASM        |
+| HMAC-signed requests                              | WASM, or Python |
+| Uses the standard library of Python               | Python      |
 | Bloom filter / HyperLogLog deduplication         | WASM        |
 | Protocol buffer serialization                     | WASM        |
 | Plugin written in Rust or C                       | WASM        |
@@ -1276,14 +1316,19 @@ absolute numbers elsewhere; the order is what matters.
 | WASM         | 1.2 us      |
 | Lua (LuaJIT) | 2.3 us      |
 | Lua 5.4      | 3 us        |
+| Python       | 3 us with Python 3.14, 4 us with 3.12 |
 | Rhai         | 4.8 us      |
 
 Lua 5.4 was measured in a separate run with the same script, and JavaScript with
-`cargo bench -p netanvil-plugin-v8`, where it took about 10% longer than WASM. A
-core can therefore generate more than 400,000 requests per second in LuaJIT.
+`cargo bench -p netanvil-plugin-v8`, where it took about 10% longer than WASM. Python
+was measured with `cargo bench -p netanvil-plugin-python`. A core can therefore generate
+more than 400,000 requests per second in LuaJIT.
 
-What the plugin itself does comes on top. Benchmarks measure generation overhead
-only; actual protocol execution latency varies by protocol.
+What the plugin itself does comes on top, and there the languages differ more. Python
+is fast where its library does the work, but it interprets loops: one with 500 steps
+took 10 times as long as in LuaJIT. Loading takes about 20 ms for each core, more with
+large modules. Benchmarks measure generation overhead only; actual protocol execution
+latency varies by protocol.
 
 ## Plugin API Reference
 
@@ -1388,6 +1433,76 @@ U+FFFD. With `body: "bytes"` in `response_config` it is a `Uint8Array`. For DNS 
 is the only choice. The result is the same object in each call, with other values. A
 script that keeps something for later has to copy the fields it needs, not `result`.
 
+### Python Plugin
+
+The same functions, arguments and results as in Lua. `generate` returns a dict. The
+fields of `ctx` and `result` are attributes, and those that are not there are `None`:
+
+```python
+import json
+import random
+
+instance = f"{random.getrandbits(32):08x}"
+token = None
+
+
+def init(targets):
+    global base
+    base = targets[0].rstrip("/")
+
+
+def generate(ctx):
+    headers = {"Content-Type": "application/json", "X-Request-ID": f"{instance}-{ctx.request_id}"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    order = {"item": random.randrange(50), "count": 1}
+    return {"method": "POST", "url": f"{base}/orders", "headers": headers, "body": json.dumps(order)}
+
+
+def response_config():
+    return {"headers": True}
+
+
+def on_response(result):
+    global token
+    if result.status == 200:
+        token = result.headers.get("x-session-token", token)
+```
+
+- A `body` or `payload` can be a `str`, which is sent as UTF-8, or `bytes` or a
+  `bytearray`. All other texts have to be `str`, and lists can be tuples.
+- `on_response` gets the body as a `str`. Bytes that are not UTF-8 are replaced by
+  U+FFFD. With `"body": "bytes"` in `response_config` it is `bytes`.
+- An exception fails the request. The log has its type, its message and the line of the
+  script.
+
+**Building it** needs Python 3.12 or later with its headers and shared library, such as
+`python3-dev` on Ubuntu 24.04:
+
+```bash
+cargo build --release --features python
+```
+
+That uses the first `python3` on the `PATH`, or the one that the environment variable
+`PYO3_PYTHON` names, such as `/usr/bin/python3.13`. Wherever the program runs, so also
+on agents, it needs the shared library (`libpython3.12.so.1.0`) and the standard library
+of the same version. Ubuntu 22.04 and Debian 12 have older ones. If the shared library is
+not where the system looks, set `LD_LIBRARY_PATH`. The standard library and installed
+modules are found as by `python3` itself: next to the `python3` on the `PATH`, so also in
+a virtual environment that is active, or with `PYTHONHOME` and `PYTHONPATH`.
+
+Prefer Python 3.14 for agents that stay up for many tests. Up to 3.13, each interpreter
+leaves about 3 MiB behind when it ends, and a test has one for each core and one more to
+check the script: with eight cores, about 30 MiB for each test until the agent is started
+again. 3.14 gives everything back.
+
+**One interpreter per core.** Each instance has an interpreter of its own with its own
+lock, so that all cores generate requests at once. This is why extension modules have to
+support that. Those of the standard library do, and modules in pure Python always work.
+Others say `does not support loading in subinterpreters` when they are imported, among
+them numpy 2.6 and orjson 3.13, while PyYAML 6.0 works. Python's JIT does not work in such
+interpreters, and builds without the global lock ("free-threaded") are not supported.
+
 ### Responses of Each Protocol
 
 What `on_response` gets as `status` and `body`:
@@ -1419,6 +1534,7 @@ What `on_response` gets as `status` and `body`:
   | Rhai       | As a string 1/64 of the memory limit (2 MiB by default), as a blob 10,000 bytes. Longer strings arrive, but adding to them or splitting them fails |
   | JavaScript | As a string what fits into the memory limit, as bytes 1/4 of it, together with all other `ArrayBuffer`s |
   | WASM       | The input buffer of the module, see `get_input_buf_len`, less about 60 bytes and the headers |
+  | Python     | What fits into the memory limit |
 
 - **Responses can be dropped before the plugin sees them.** They wait until the next
   request is due on that core. Up to 1024 can wait, with bodies and headers of up to

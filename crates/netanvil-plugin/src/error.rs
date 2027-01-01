@@ -14,6 +14,9 @@ pub enum PluginError {
     #[error("V8/JS error: {0}")]
     V8(String),
 
+    #[error("Python error: {0}")]
+    Python(String),
+
     #[error("{call} took longer than the limit of {limit:?}")]
     TimeLimit {
         call: &'static str,

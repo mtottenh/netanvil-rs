@@ -41,12 +41,13 @@ For a long-running daemon with an HTTP API and test queue, see
 # PLUGIN OPTIONS
 
 *--plugin* _PATH_
-	Path to a plugin script (_.lua_, _.rhai_, _.js_, _.wasm_). The plugin is read
+	Path to a plugin script (_.lua_, _.rhai_, _.js_, _.py_, _.wasm_). The plugin is read
 	locally and pushed to every agent before the test starts.
 
 *--plugin-type* _TYPE_
-	_hybrid_, _lua_, _rhai_, _wasm_, _js_, or _auto_. Default: _auto_. Agents only
-	accept _js_ if their operator allows it, see *netanvil-cli-agent*(1).
+	_hybrid_, _lua_, _rhai_, _wasm_, _js_, _python_, or _auto_. Default: _auto_.
+	Agents only accept _js_ if their operator allows it, and _python_ if they were
+	built with it, see *netanvil-cli-agent*(1).
 
 *--plugin-load-timeout* _DURATION_
 	Time that loading the plugin, including its *init* function, may take, at

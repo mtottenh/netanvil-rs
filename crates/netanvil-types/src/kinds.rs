@@ -231,6 +231,8 @@ kinds! {
         Rhai,
         /// V8 JavaScript per-request generator. Requires the `v8` feature flag.
         Js,
+        /// Python per-request generator. Requires the `python` feature flag.
+        Python,
     }
 }
 
@@ -301,6 +303,16 @@ impl PluginType {
                 other_names: &["v8", "javascript"],
                 extension: Some("js"),
                 summary: "V8 JavaScript, requires --features v8",
+                is_text: true,
+                only_http: false,
+                generates_requests: true,
+                always_sets_payload: false,
+            },
+            Self::Python => &PluginFacts {
+                name: "python",
+                other_names: &["py"],
+                extension: Some("py"),
+                summary: "Python per request, requires --features python",
                 is_text: true,
                 only_http: false,
                 generates_requests: true,
@@ -414,6 +426,7 @@ mod tests {
             ("hybrid", PluginType::Hybrid),
             ("LuaJIT", PluginType::Lua),
             ("v8", PluginType::Js),
+            ("Python", PluginType::Python),
         ] {
             assert_eq!(PluginType::from_name(name), Some(expected));
         }

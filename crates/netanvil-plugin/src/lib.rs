@@ -12,18 +12,18 @@
 //! - **Rhai** (`rhai_runtime`): Scripts in a language written in Rust. Slower
 //!   than Lua.
 //!
-//! Lua and JavaScript are in the crates `netanvil-plugin-luajit` (or
-//! `netanvil-plugin-lua54`) and `netanvil-plugin-v8`.
+//! Lua, JavaScript and Python are in the crates `netanvil-plugin-luajit` (or
+//! `netanvil-plugin-lua54`), `netanvil-plugin-v8` and `netanvil-plugin-python`.
 //!
 //! # Limits
 //!
-//! Plugins are untrusted: whoever may submit a test chooses the plugin. Every
-//! runtime runs plugin code under a time limit (`watchdog`) and a memory limit
-//! and gives it no access to files, the network or the environment.
+//! Every runtime runs plugin code under a time limit (`watchdog`) and a memory
+//! limit. All but Python give it no access to files, the network or the
+//! environment, so that a plugin does not have to be trusted with them.
 //!
 //! # Shared types
 //!
-//! The `types`, `spec` and `error` modules are public so that the script
+//! The `types`, `spec`, `stack` and `error` modules are public so that the script
 //! runtimes in other crates can reuse them. `spec` is the only place that
 //! knows what a plugin may return for each protocol.
 
@@ -34,7 +34,7 @@ pub mod error;
 pub mod hybrid;
 pub mod rhai_runtime;
 pub mod spec;
-mod stack;
+pub mod stack;
 pub mod types;
 mod wasi;
 pub mod wasm;

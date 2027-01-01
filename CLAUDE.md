@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build and Development Commands
 
 ```bash
-cargo build              # Build the default members (all but the lua54 and v8 plugins)
+cargo build              # Build the default members (all but the lua54, v8 and python plugins)
 cargo build --release    # Optimized build
 cargo test               # Run all tests of the default members
 cargo test -p netanvil-core # Run tests for a specific crate
@@ -76,6 +76,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-plugin-luajit` — Lua plugins, per-request and hybrid, with LuaJIT. Depends on mlua.
 - `netanvil-plugin-lua54` — The same with Lua 5.4, built from netanvil-plugin-luajit with the feature `lua54`. Not in default-members (link conflict with LuaJIT).
 - `netanvil-plugin-v8` — JavaScript per-request generator. Not in default-members; enabled with `--features v8`.
+- `netanvil-plugin-python` — Python per-request generator: CPython through `pyo3-ffi`, one interpreter per instance, not confined. Not in default-members; enabled with `--features python`, needs Python 3.12 or later with headers (`PYO3_PYTHON` selects one).
 - `netanvil-test-servers` — Loopback servers for tests, including ones that record what they receive. Its module `model` is a target without a socket, behind `RequestExecutor`, for tests of the engine on a simulated clock.
 - `netanvil-dashboard` — Live view of a test in the terminal: model, screens, keys and the terminal itself (ratatui without a backend). Depends on types and proto; must not depend on the engine or the network.
 - `netanvil-cli` — CLI entry point. Depends on clap.

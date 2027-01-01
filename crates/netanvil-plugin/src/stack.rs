@@ -50,7 +50,7 @@ thread_local! {
 }
 
 /// Run `f` on the large stack of this thread.
-pub(crate) fn with_large_stack<R>(f: impl FnOnce() -> R) -> std::io::Result<R> {
+pub fn with_large_stack<R>(f: impl FnOnce() -> R) -> std::io::Result<R> {
     let stack = match STACK.take() {
         Some(stack) => stack,
         None => Stack::new()?,

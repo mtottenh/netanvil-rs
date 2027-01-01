@@ -12,6 +12,7 @@ const PREFIX: &str = "netanvil-";
 const NOT_BY_DEFAULT: &[(&str, &str)] = &[
     ("plugin-lua54", "cannot be linked together with LuaJIT"),
     ("plugin-v8", "V8 is large, and is downloaded ready-made"),
+    ("plugin-python", "needs Python 3.12 or later, also to run"),
 ];
 
 /// Crates that everything else is built on. All their libraries are documented.
